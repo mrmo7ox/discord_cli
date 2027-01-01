@@ -38,7 +38,7 @@ writeFileSync(`${dist}/tmp/native.json`, JSON.stringify({ id, files: files.map((
 
 writeFileSync(
 	`${dist}/tmp/sea.json`,
-	JSON.stringify({ main: `${dist}/tmp/app.cjs`, output: `${dist}/tmp/app.blob`, disableExperimentalSEAWarning: true, useCodeCache: true, assets: { 'native.json': `${dist}/tmp/native.json`, ...Object.fromEntries(files) } })
+	JSON.stringify({ main: `${dist}/tmp/app.cjs`, output: `${dist}/tmp/app.blob`, disableExperimentalSEAWarning: true, useCodeCache: true, assets: { 'rnnoise.wasm': 'node_modules/@jitsi/rnnoise-wasm/dist/rnnoise.wasm', 'native.json': `${dist}/tmp/native.json`, ...Object.fromEntries(files) } })
 );
 execFileSync(process.execPath, ['--experimental-sea-config', `${dist}/tmp/sea.json`], { stdio: 'inherit' });
 

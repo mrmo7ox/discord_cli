@@ -11,6 +11,7 @@ import { Call } from './call.js';
 import { Calls, signs } from './calls.js';
 import { Gateway } from './gateway.js';
 import { fit, Pictures } from './picture.js';
+import { checkFfmpeg, screens } from './video.js';
 import { clean, content, graphemes, media, messageLines, nameOf, oneLine, paint, width, wrap } from './text.js';
 
 const { UserError } = api;
@@ -30,6 +31,8 @@ const NEWS = 100;
 const RING_EVERY = 3000;
 const RING_FOR = 60_000;
 const CALL_ROWS = 300;
+const VIDEO_EVERY = 66;
+const PAN = 0.5;
 const KEYS = [
 	['EVERYWHERE'],
 	['Mouse', 'click anything'],
@@ -44,6 +47,7 @@ const KEYS = [
 	['F7', 'people, on or off'],
 	['F8', 'calls, on or off'],
 	['F9', 'call, join or answer'],
+	['F10', 'mute, or hold to talk'],
 	['Ctrl+C', 'quit'],
 	['LIST'],
 	['Up Down', 'choose'],
@@ -75,10 +79,22 @@ const KEYS = [
 	['/mute', 'microphone on or off'],
 	['/deafen', 'sound on or off'],
 	['/hangup', 'leave the call'],
+	['/share', 'share your screen, or stop'],
+	['/watch WHO', 'watch a screen or camera'],
+	['/volume WHO 50', 'how loud someone is'],
+	['/sound', 'microphone, speakers, noise'],
+	['/search WORDS', 'find messages'],
+	['/pins', 'pinned messages'],
+	['/threads', 'threads of this channel'],
 	['/help', 'this list'],
 	['/logout', 'delete the token'],
 	['/quit', 'quit'],
 	['//text', 'starts with one /'],
+	['WATCHING'],
+	['+ -', 'zoom'],
+	['Arrows', 'move when zoomed'],
+	['Tab', 'chat and keep watching'],
+	['Esc', 'stop watching'],
 	['SIGNS'],
 	['#  ~  =', 'text, voice, forum'],
 	['*', 'something new'],
@@ -97,15 +113,15 @@ export function openUrl(address) {
 }
 
 export class Chat {
-	constructor({ token, input = process.stdin, output = process.stdout, open = openUrl, gateway = {}, pictures = {}, voice = {} }) {
-		Object.assign(this, { token, input, output, open, voice, call: null });
+	constructor({ token, input = process.stdin, output = process.stdout, open = openUrl, gateway = {}, pictures = {}, voice = {}, settings = {}, save = () => {} }) {
+		Object.assign(this, { token, input, output, open, voice, save, call: null, settings: { mic: '', speakers: '', clean: true, hold: false, volumes: {}, ...settings } });
 		this.gateway = new Gateway(token, (type, data) => this.event(type, data), gateway);
 		this.pictures = new Pictures(() => this.drawSoon(), { deep: (output.getColorDepth?.() ?? 24) >= 24, ...pictures });
 		this.me = { id: '' };
 		this.focus = 'list';
 		this.tab = 'servers';
 		this.tabs = Object.fromEntries(TABS.map(([id, title]) => [id, { title, items: [], filter: '', index: 0 }]));
-		this.gifs = null;
+		this.extra = null;
 		this.rooms = new Map();
 		this.chats = new Map();
 		this.drafts = new Map();
@@ -186,6 +202,7 @@ export class Chat {
 			clearTimeout(this.later);
 			clearInterval(this.bell);
 			clearTimeout(this.nextFrame);
+			clearTimeout(this.videoSoon);
 			this.call?.end();
 			this.gateway.stop();
 			input.off('data', read);
@@ -212,7 +229,7 @@ export class Chat {
 	}
 
 	get level() {
-		return this.gifs ?? this.tabs[this.tab];
+		return this.extra ?? this.tabs[this.tab];
 	}
 	get rows() {
 		const { items, filter } = this.level;
@@ -244,7 +261,7 @@ export class Chat {
 		return `${nameOf(this.userOf(s.user_id))}${s.user_id === this.me.id ? ' (you)' : ''}${extra ? `  ${extra}` : ''}`;
 	}
 	show(tab) {
-		this.gifs = null;
+		this.extra = null;
 		this.tab = tab;
 		this.focus = 'list';
 	}
@@ -296,6 +313,7 @@ export class Chat {
 
 	async enter(item) {
 		if (!item || item.kind === 'heading') return;
+		if (item.run) return item.run();
 		if (item.kind === 'friend') {
 			const c = this.direct(await api.openDirect(this.token, item.id));
 			this.loadDirect().catch(() => {});
@@ -304,15 +322,112 @@ export class Chat {
 		if (item.kind === 'guild') return this.openServer(item);
 		if (item.kind === 'gif') {
 			if (this.channel?.id !== item.channel) throw new UserError('You changed the chat. Search for the GIF again.');
-			this.gifs = null;
+			this.extra = null;
 			this.focus = 'write';
 			return this.add(await api.sendMessage(this.token, item.channel, { content: item.url }));
 		}
-		if (item.kind === 'forum') {
-			this.open(`https://discord.com/channels/${item.guild}/${item.id}`);
-			return this.say('Forums open in the browser.');
-		}
+		if (item.kind === 'forum') return this.openThreads(item);
 		return this.openChannel(item);
+	}
+
+	listing(title, items) {
+		this.extra = { title, items, filter: '', index: Math.max(0, items.findIndex((x) => !x.run)) };
+		this.focus = 'list';
+		this.overlay = null;
+	}
+	async openThreads(x) {
+		const forum = x.kind === 'forum';
+		this.say('Loading...');
+		const row = (c) => ({ kind: 'channel', id: c.id, label: oneLine(c.name), mark: '>', guild: x.guild, thread: true });
+		const load = async (from) => {
+			const { threads = [], has_more: more } = await api.threads(this.token, x.id, from);
+			for (const c of threads) this.names.set(c.id, c.name);
+			return [...threads.map(row), ...(more && threads.length ? [{ kind: 'more', label: 'Show older ones', run: () => next(from + threads.length) }] : [])];
+		};
+		const next = async (from) => {
+			const list = this.extra;
+			const more = await load(from);
+			if (this.extra === list) list.items = [...list.items.filter((i) => i.kind !== 'more'), ...more];
+		};
+		const items = await load(0);
+		this.listing(`${forum ? 'Forum' : 'Threads'}: ${x.label}`, [{ kind: 'new', label: forum ? 'New post' : 'New thread', mark: '+', run: () => this.startThread(x) }, ...items]);
+		this.say(items.length ? 'Enter opens one, Esc goes back.' : `No ${forum ? 'posts' : 'threads'} here yet.`);
+	}
+	ask(label, done) {
+		this.mode = { kind: 'ask', label, done };
+		this.focus = 'write';
+		this.setText('');
+	}
+	startThread(x, m) {
+		const open = (c) => {
+			this.names.set(c.id, c.name);
+			this.extra = null;
+			return this.openChannel({ kind: 'channel', id: c.id, label: oneLine(c.name), mark: '>', guild: x.guild, thread: true });
+		};
+		const forum = x.kind === 'forum';
+		this.ask(forum ? 'Title of the post' : 'Name of the thread', async (title) => {
+			if (title.length > 100) throw new UserError('The title can have 100 characters at most.');
+			if (!forum) return open(await api.newThread(this.token, x.id, title, m?.id));
+			this.ask('Message', async (text) => open(await api.newPost(this.token, x.id, title, text)));
+		});
+	}
+	foundRow(m, guild) {
+		const c = this.chatOf(m.channel_id, guild);
+		const day = new Date(api.timeOf(m.id)).toLocaleDateString([], { day: 'numeric', month: 'short' });
+		const text = oneLine(content(m, this.names)) || 'file';
+		return { kind: 'found', label: `${day} ${nameOf(m.author)}: ${text}`, run: () => this.openChannel({ ...c, kind: 'channel' }, m.id) };
+	}
+	async search(rest) {
+		const x = this.channel;
+		const guild = x ? x.guild : this.server;
+		if (!x && !guild) throw new UserError('Open a server or a chat first.');
+		let words = rest;
+		let author;
+		let here = false;
+		words = words.replace(/(?:^|\s)from:@?(\S+)/i, (_, who) => ((author = this.find(who).id), ' ')).replace(/(?:^|\s)in:here\b/i, () => ((here = true), ' ')).trim();
+		if (!words && !author) throw new UserError('Write it like /search pizza, or /search from:sam pizza in:here');
+		this.say('Searching...');
+		const load = async (offset) => {
+			const r = await api.search(this.token, { guild, channel: guild && !here ? null : x?.id, words, author, offset });
+			for (const c of r.channels) this.names.set(c.id, c.name);
+			const end = offset + 25;
+			return { total: r.total, rows: [...r.list.map((m) => this.foundRow(m, guild)), ...(r.total > end && r.list.length && end <= 9975 ? [{ kind: 'more', label: 'Show more', run: () => next(end) }] : [])] };
+		};
+		const next = async (offset) => {
+			const list = this.extra;
+			const { rows } = await load(offset);
+			if (this.extra === list) list.items = [...list.items.filter((i) => i.kind !== 'more'), ...rows];
+		};
+		const { total, rows } = await load(0);
+		if (!rows.length) throw new UserError('Nothing found.');
+		this.listing(`Found ${total}: ${oneLine(rest)}`, rows);
+		this.extra.index = 0;
+		this.say('Enter jumps to the message, Esc goes back.');
+	}
+	find(who) {
+		const name = who.replace(/^@/, '').toLowerCase();
+		const all = [this.me, ...this.crowd, ...(this.channel?.users ?? []), ...this.messages.map((m) => m.author), ...this.calls.users.values(), ...this.tabs.direct.items.flatMap((x) => x.users ?? [])];
+		const same = (u, ok) => [u.username, u.global_name].some((n) => n && ok(n.toLowerCase()));
+		const user = all.find((u) => same(u, (n) => n === name)) ?? all.find((u) => same(u, (n) => n.startsWith(name)));
+		if (!user) throw new UserError(`Nobody called ${oneLine(who)} here.`);
+		return user;
+	}
+	async openPins(x) {
+		this.say('Loading...');
+		const load = async (before) => {
+			const { list, more } = await api.pins(this.token, x.id, before);
+			return [...list.map((p) => this.foundRow({ channel_id: x.id, ...p.message }, x.guild)), ...(more && list.length ? [{ kind: 'more', label: 'Show older ones', run: () => next(list.at(-1).pinned_at) }] : [])];
+		};
+		const next = async (before) => {
+			const list = this.extra;
+			const more = await load(before);
+			if (this.extra === list) list.items = [...list.items.filter((i) => i.kind !== 'more'), ...more];
+		};
+		const items = await load();
+		if (!items.length) return this.say('Nothing is pinned here.');
+		this.listing(`Pinned: ${x.label}`, items);
+		this.extra.index = 0;
+		this.say('Enter jumps to the message, Esc goes back.');
 	}
 
 	async openServer({ id, label }) {
@@ -467,7 +582,7 @@ export class Chat {
 		await this.ready;
 		const ringing = this.ring?.id === x.id;
 		const ringThem = !x.guild && !this.calls.active(x.id);
-		const call = new Call({ item: x, me: this.me.id, gateway: this.gateway, on: (type, data) => this.safely(() => this.callChanged(call, type, data, ringThem)), ...this.voice });
+		const call = new Call({ item: x, me: this.me.id, gateway: this.gateway, settings: this.settings, on: (type, data) => (type === 'picture' ? this.videoCame() : this.safely(() => this.callChanged(call, type, data, ringThem))), ...this.voice });
 		this.call?.end('', false);
 		this.call = call;
 		clearInterval(this.clock);
@@ -492,7 +607,13 @@ export class Chat {
 		} else if (type === 'on' && call.state === 'on') {
 			const { problems } = call;
 			this.say(problems.length ? `You're in the call, but ${problems.join(' and ')}.` : "You're in the call. F9 mutes or leaves.", problems.length ? 'bad' : 'dim');
-		} else if (type === 'ended') {
+		} else if (type === 'unwatched') {
+			if (this.overlay?.watch) this.overlay = null;
+			this.say(data || 'You stopped watching.', data ? 'warn' : 'dim');
+		} else if (type === 'sharing') this.say('You are sharing your screen. The Stop button ends it.', 'unread');
+		else if (type === 'unshared') this.say(data || 'You stopped sharing your screen.', data ? 'bad' : 'dim');
+		else if (type === 'ended') {
+			if (this.overlay?.watch) this.overlay = null;
 			this.call = null;
 			clearInterval(this.clock);
 			this.say(data || 'You left the call.', data ? 'warn' : 'dim');
@@ -513,6 +634,87 @@ export class Chat {
 		call.set({ deaf: !call.deaf });
 		this.say(call.deaf ? "Sound and microphone off. They can't hear you either." : 'Sound on.');
 	}
+	videoCame() {
+		if (!this.overlay?.watch) return;
+		this.videoSoon ??= setTimeout(() => {
+			this.videoSoon = null;
+			if (!this.output.writableNeedDrain) this.draw();
+			else this.videoCame();
+		}, VIDEO_EVERY);
+	}
+	async watch(user, kind) {
+		const call = this.inMyCall();
+		const s = this.calls.people(call.channel).find((x) => x.user_id === user.id);
+		kind ??= s?.self_stream ? 'screen' : 'camera';
+		if (user.id === this.me.id) throw new UserError("You can't watch yourself.");
+		if (!s?.[kind === 'screen' ? 'self_stream' : 'self_video']) throw new UserError(`${nameOf(user)} isn't sharing anything in your call.`);
+		await checkFfmpeg();
+		if (call !== this.call) return;
+		if (call.watch?.user !== user.id || call.watch.kind !== kind) call.watchUser(user.id, kind);
+		if (!call.watch) return;
+		this.overlay = { watch: true };
+		this.say('+ and - zoom, arrows move, Tab goes to the chat, Esc stops.');
+	}
+	watchActions(only) {
+		const { call } = this;
+		if (!call) return [];
+		return this.calls.people(call.channel).filter((s) => s.user_id !== this.me.id && (!only || s.user_id === only)).flatMap((s) => {
+			const user = this.userOf(s.user_id);
+			return [
+				...(s.self_stream ? [{ label: `Watch the screen of ${nameOf(user)}`, run: () => this.watch(user, 'screen') }] : []),
+				...(s.self_video ? [{ label: `Watch the camera of ${nameOf(user)}`, run: () => this.watch(user, 'camera') }] : [])
+			];
+		});
+	}
+	async toggleShare() {
+		const call = this.inMyCall();
+		if (call.share) return call.unshare();
+		if (call.state !== 'on') throw new UserError('Wait until the call is connected.');
+		await checkFfmpeg();
+		const list = await screens();
+		if (!list.length) throw new UserError('No screen found to share. On Mac, allow screen recording for your terminal in the system settings.');
+		this.openMenu('Share your screen with everyone in this call? (picture only, no sound)', [
+			...list.map((x) => ({ label: `Share: ${x.label}`, run: () => (this.say('Starting...'), this.inMyCall().shareScreen(x)) })),
+			{ label: 'No, go back', run: () => {} }
+		]);
+	}
+	setSound(change, text) {
+		Object.assign(this.settings, change);
+		this.save(this.settings);
+		const problems = this.call?.sound?.tune?.(this.settings) ?? [];
+		this.say(problems.length ? `Couldn't open ${problems.join(' and ')}.` : text, problems.length ? 'bad' : 'dim');
+	}
+	chooseDevice(kind) {
+		const names = this.inMyCall().sound?.devices?.(kind) ?? [];
+		const key = kind === 'in' ? 'mic' : 'speakers';
+		const now = this.settings[key];
+		this.openMenu(kind === 'in' ? 'Which microphone?' : 'Which speakers?', ['', ...names].map((name) => ({ label: `${name === now ? '* ' : '  '}${oneLine(name) || 'The one the computer uses'}`, run: () => this.setSound({ [key]: name }, `Using ${oneLine(name) || 'the one the computer uses'}.`) })));
+	}
+	soundMenu() {
+		const { clean: noise, hold, mic, speakers } = this.settings;
+		this.openMenu('Sound', [
+			...(this.call ? [{ label: `Microphone: ${oneLine(mic) || 'automatic'}`, run: () => this.chooseDevice('in') }, { label: `Speakers: ${oneLine(speakers) || 'automatic'}`, run: () => this.chooseDevice('out') }] : []),
+			{ label: `Noise removal: ${noise ? 'on' : 'off'}`, run: () => this.setSound({ clean: !noise }, `Noise removal ${noise ? 'off' : 'on'}.`) },
+			{ label: `Push to talk: ${hold ? 'on' : 'off'}`, run: () => this.setSound({ hold: !hold }, hold ? 'The microphone opens by itself when you talk.' : 'Hold F10 to talk.') }
+		]);
+	}
+	setVolume(user, percent) {
+		const volumes = { ...this.settings.volumes, [user.id]: percent };
+		if (percent === 100) delete volumes[user.id];
+		this.setSound({ volumes }, `${nameOf(user)} is at ${percent}%.`);
+	}
+	volumeMenu(user) {
+		const now = this.settings.volumes[user.id] ?? 100;
+		this.openMenu(`How loud is ${nameOf(user)}?`, [0, 25, 50, 75, 100, 150, 200].map((n) => ({ label: `${n === now ? '* ' : '  '}${n ? `${n}%` : 'Silent'}`, run: () => this.setVolume(user, n) })));
+		this.overlay.menu.index = Math.max(0, [0, 25, 50, 75, 100, 150, 200].indexOf(now));
+	}
+	talkKey() {
+		if (!this.settings.hold) return this.toggleMute();
+		const call = this.inMyCall();
+		if (call.mute || call.deaf) throw new UserError('The microphone is off. Unmute first.');
+		call.sound?.press?.();
+	}
+
 	speaks(s) {
 		return !!this.call && this.call.channel === s.channel_id && this.call.isSpeaking(s.user_id);
 	}
@@ -544,6 +746,9 @@ export class Chat {
 			return this.openMenu(`In call: ${x.label}`, [
 				{ label: this.call.mute || this.call.deaf ? 'Turn the microphone on' : 'Mute the microphone', run: () => this.toggleMute() },
 				{ label: this.call.deaf ? 'Turn the sound on' : 'Deafen (no sound, no microphone)', run: () => this.toggleDeaf() },
+				...this.watchActions(),
+				{ label: this.call.share ? 'Stop sharing your screen' : 'Share your screen', run: () => this.toggleShare() },
+				{ label: 'Sound: microphone, speakers, noise, push to talk', run: () => this.soundMenu() },
 				{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() },
 				{ label: 'Open the chat', run: () => this.choose(x) }
 			]);
@@ -675,6 +880,7 @@ export class Chat {
 
 	listActions(x) {
 		if (!x || x.kind === 'heading') return [];
+		if (x.run) return [{ label: 'Open', run: x.run }];
 		const open = { label: x.kind === 'gif' ? 'Send this GIF' : 'Open', run: () => this.choose(x) };
 		if (x.kind === 'gif') return [open, { label: 'Look at it in the browser', run: () => this.openMedia(x) }];
 		const leave = this.leaveAction(x);
@@ -693,10 +899,12 @@ export class Chat {
 			open,
 			...(calls && this.call?.channel === x.id ? [{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() }] : calls ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
 			...(this.ring?.id === x.id ? [{ label: 'Decline', danger: true, run: () => this.declineCall(x.id) }] : []),
-			...(x.kind === 'channel' ? [{ label: 'Mark as read', run: () => this.readAll([x.id]) }] : []),
+			...(x.kind === 'channel' ? [{ label: 'Mark as read', run: () => this.readAll([x.id]) }, { label: 'Pinned messages', run: () => this.openPins(x) }] : []),
+			...(x.kind === 'channel' && x.guild && !x.voice && !x.thread ? [{ label: 'Threads', run: () => this.openThreads(x) }] : []),
+			...(x.kind === 'forum' ? [{ label: 'New post', run: () => this.startThread(x) }] : []),
 			{ label: 'Open in the browser', run: () => this.open(link) },
 			{ label: 'Copy link', run: () => this.copy(link, 'Link') },
-			...(x.guild ? [{ label: 'Make an invite (7 days) and copy it', run: async () => this.copy(await api.invite(this.token, x.id), 'Invite') }] : []),
+			...(x.guild && !x.thread ? [{ label: 'Make an invite (7 days) and copy it', run: async () => this.copy(await api.invite(this.token, x.id), 'Invite') }] : []),
 			...last,
 			...(!x.guild && !x.group ? this.personActions(x.users?.[0]) : [])
 		];
@@ -717,6 +925,10 @@ export class Chat {
 		this.picked = '';
 		this.setText(kind === 'edit' ? m.content : '');
 	}
+	openThread(t) {
+		this.names.set(t.id, t.name);
+		return this.openChannel({ kind: 'channel', id: t.id, label: oneLine(t.name), mark: '>', guild: this.channel.guild, thread: true });
+	}
 	messageActions(m) {
 		const { id, guild } = this.channel;
 		const mine = m.author.id === this.me.id;
@@ -728,6 +940,7 @@ export class Chat {
 		return [
 			{ label: 'Reply', run: () => this.begin('reply', m) },
 			{ label: 'React', run: () => this.begin('react', m) },
+			...(m.thread ? [{ label: 'Open the thread', run: () => this.openThread(m.thread) }] : guild && !this.channel.thread && !this.channel.voice ? [{ label: 'Start a thread', run: () => this.startThread(this.channel, m) }] : []),
 			...(mine ? [{ label: 'Edit', run: () => this.begin('edit', m) }, del('Delete')] : []),
 			...(things.length ? [{ label: 'Open the file or link', run: () => this.openMedia(things[0]) }] : []),
 			...(m.content ? [{ label: 'Copy text', run: () => this.copy(content(m, this.names), 'Text') }] : []),
@@ -763,24 +976,29 @@ export class Chat {
 		this.openMenu(x?.label ?? '', this.listActions(x));
 	}
 
-	async openChannel(c) {
+	async openChannel(c, around) {
 		if (this.channel) {
 			this.drafts.set(this.channel.id, this.mode ? '' : this.text.join(''));
 			this.chats.delete(this.channel.id);
-			this.chats.set(this.channel.id, this.messages.slice(-50));
+			if (!this.away) this.chats.set(this.channel.id, this.messages.slice(-50));
 			if (this.chats.size > CHATS) this.chats.delete(this.chats.keys().next().value);
 		}
-		const known = this.chats.get(c.id);
+		const known = around ? null : this.chats.get(c.id);
 		this.setText(this.drafts.get(c.id) ?? '');
-		Object.assign(this, { channel: { users: [], ...c }, messages: known ?? [], picked: '', scroll: 0, mode: null, overlay: null, all: false, focus: 'write' });
+		Object.assign(this, { channel: { users: [], ...c }, messages: known ?? [], picked: '', scroll: 0, mode: null, overlay: null, all: false, away: !!around, focus: around ? 'messages' : 'write' });
 		const mine = this.channel;
 		this.peopleAt = 1;
 		if (c.guild) this.gateway.subscribe(c.guild, c.id);
 		this.typing.clear();
 		this.unread.delete(c.id);
 		this.say(known ? '' : 'Loading messages...');
-		const list = await api.messages(this.token, c.id);
+		const list = await api.messages(this.token, c.id, { around });
 		if (this.channel !== mine) return;
+		if (around) {
+			for (const m of list) this.put(m);
+			this.picked = this.messages.some((m) => m.id === around) ? around : (this.messages.at(-1)?.id ?? '');
+			return this.say('Esc goes back to the newest messages.');
+		}
 		const newest = BigInt(list[0]?.id ?? 0);
 		this.messages = this.messages.filter((m) => BigInt(m.id) > newest);
 		for (const m of list) this.put(m);
@@ -800,7 +1018,7 @@ export class Chat {
 	}
 
 	add(m) {
-		if (!m || m.channel_id !== this.channel?.id) return;
+		if (!m || m.channel_id !== this.channel?.id || this.away) return;
 		const fresh = this.put(m);
 		if (fresh && this.scroll) this.scroll += this.linesOf(this.messages.indexOf(m)).length;
 		if (this.messages.length > KEEP && !this.scroll && !this.picked) {
@@ -833,7 +1051,26 @@ export class Chat {
 		}
 	}
 
+	async newer() {
+		if (!this.away || this.loading || !this.messages.length) return;
+		this.loading = true;
+		const mine = this.channel;
+		try {
+			const list = await api.messages(this.token, mine.id, { after: this.messages.at(-1).id });
+			if (this.channel !== mine) return;
+			const before = this.lines().length;
+			for (const m of list) this.put(m);
+			if (!this.picked) this.scroll += this.lines().length - before;
+			if (list.length < 50) {
+				this.away = false;
+				this.seen();
+			}
+		} finally {
+			this.loading = false;
+		}
+	}
 	async catchUp() {
+		if (this.away) return;
 		const id = this.channel?.id;
 		const last = this.messages.at(-1);
 		if (!id || !last) return;
@@ -937,7 +1174,13 @@ export class Chat {
 	personMenu(u) {
 		if (!u) return this.say('Nothing to do here.');
 		if (u.id === this.me.id) return this.say('That is you.');
-		return this.openMenu(nameOf(u), [{ label: `Write to ${nameOf(u)}`, run: () => this.choose({ kind: 'friend', id: u.id }) }, ...this.personActions(u)]);
+		const inside = this.call && this.calls.people(this.call.channel).some((s) => s.user_id === u.id);
+		return this.openMenu(nameOf(u), [
+			...this.watchActions(u.id),
+			...(inside ? [{ label: `Volume: ${this.settings.volumes[u.id] ?? 100}%`, run: () => this.volumeMenu(u) }] : []),
+			{ label: `Write to ${nameOf(u)}`, run: () => this.choose({ kind: 'friend', id: u.id }) },
+			...this.personActions(u)
+		]);
 	}
 
 	event(type, d) {
@@ -1009,6 +1252,20 @@ export class Chat {
 			this.setText('');
 			return this.command(command[1].toLowerCase(), (command[2] ?? '').trim(), text);
 		}
+		if (this.mode?.kind === 'ask') {
+			const { mode } = this;
+			this.mode = null;
+			this.setText('');
+			try {
+				return await mode.done(text);
+			} catch (e) {
+				if (!this.mode && !this.text.length) {
+					this.mode = mode;
+					this.setText(text);
+				}
+				throw e;
+			}
+		}
 		if (!this.channel) throw new UserError('Open a chat first.');
 		const { id } = this.channel;
 		const mode = this.mode;
@@ -1025,6 +1282,7 @@ export class Chat {
 			else {
 				this.add(await api.sendMessage(this.token, id, { content: body, reply: mode?.id }));
 				if (this.channel?.id === id) this.scroll = 0;
+				if (this.channel?.id === id && this.away) await this.openChannel(this.channel);
 			}
 		};
 		const mine = this.queue.then(send);
@@ -1063,6 +1321,27 @@ export class Chat {
 		if (name === 'mute') return this.toggleMute();
 		if (name === 'deafen') return this.toggleDeaf();
 		if (name === 'hangup') return this.inMyCall().end();
+		if (name === 'share') return this.toggleShare();
+		if (name === 'sound') return this.soundMenu();
+		if (name === 'search') return this.search(rest);
+		if (name === 'watch') {
+			if (rest) return this.watch(this.find(rest));
+			this.inMyCall();
+			const all = this.watchActions();
+			if (!all.length) throw new UserError('Nobody is sharing a screen or camera in your call.');
+			return all.length === 1 ? all[0].run() : this.openMenu('What do you want to watch?', all);
+		}
+		if (name === 'volume') {
+			const [, who, much] = /^(\S.*?)(?:\s+(\d{1,3})%?)?$/.exec(rest) ?? [];
+			if (!who || Number(much) > 200) throw new UserError('Write it like /volume sam 50 (0 to 200)');
+			return much ? this.setVolume(this.find(who), Number(much)) : this.volumeMenu(this.find(who));
+		}
+		if (name === 'pins' || name === 'threads') {
+			if (!this.channel) throw new UserError('Open a chat first.');
+			if (name === 'pins') return this.openPins(this.channel);
+			if (!this.channel.guild || this.channel.thread || this.channel.voice) throw new UserError('Only text channels have threads.');
+			return this.openThreads(this.channel);
+		}
 		if (name === 'voice' || name === 'call') {
 			const x = this.channel;
 			if (this.ring && this.ring.id !== x?.id) return this.callMenu(this.ring.item);
@@ -1080,8 +1359,7 @@ export class Chat {
 			if (!list.length) throw new UserError('No GIF found.');
 			if (this.channel?.id !== id) return;
 			const items = list.map((g) => ({ kind: 'gif', label: oneLine(g.title) || oneLine(g.url.split('/').pop()), url: g.url, channel: id }));
-			this.gifs = { title: `GIF: ${oneLine(rest)}`, items, filter: '', index: 0 };
-			this.focus = 'list';
+			this.listing(`GIF: ${oneLine(rest)}`, items);
 			return this.say('Click or Enter sends the GIF, Ctrl+O looks at it in the browser first, Esc goes back.');
 		}
 		const path = rest.replace(/^(["'])(.*)\1$/, '$2').replace(/^~(?=[\\/])/, homedir());
@@ -1104,8 +1382,10 @@ export class Chat {
 		if (this.pasting) return this.type(k.name === 'return' || k.name === 'enter' ? '\n' : text);
 		if (k.ctrl && k.name === 'c') return this.quit();
 		if (k.name === 'f9' && this.ring) return this.callMenu(this.ring.item);
+		if (k.name === 'f10') return this.talkKey();
 		if (this.overlay?.menu) return this.menuKey(k);
-		if (this.overlay) return this.closeOverlay();
+		if (this.overlay?.watch && k.name !== 'f9') return this.watchKey(text, k);
+		if (this.overlay && !this.overlay.watch) return this.closeOverlay();
 		if (k.name === 'f6') return this.actions();
 		if (k.name === 'f9') return this.callMenu(this.call?.item ?? this.channel);
 		const f = ['f1', 'f2', 'f3'].indexOf(k.name);
@@ -1126,12 +1406,27 @@ export class Chat {
 			const page = Math.max(1, this.height - 2);
 			this.picked = '';
 			if (k.name === 'pageup' && this.scroll + this.height >= this.total) await this.older();
+			if (k.name === 'pagedown' && this.scroll <= page) await this.newer();
 			this.scroll = Math.max(0, Math.min(this.scroll + (k.name === 'pageup' ? page : -page), this.lines().length - this.height));
 			return;
 		}
 		if (this.focus === 'list') return this.listKey(text, k);
 		if (this.focus === 'messages') return this.messageKey(text, k);
 		return this.writeKey(text, k);
+	}
+
+	watchKey(text, k) {
+		const { screen } = this.call?.watch ?? {};
+		if (k.name === 'escape') return this.call?.unwatch();
+		if (k.name === 'tab') {
+			this.overlay = null;
+			return this.say('Still watching. The Watch button goes back to it.');
+		}
+		if (!screen) return;
+		const way = { left: [-PAN, 0], right: [PAN, 0], up: [0, -PAN], down: [0, PAN] }[k.name];
+		if (way) screen.move(screen.zoom, ...way);
+		else if (text === '+' || text === '=') screen.move(screen.zoom + 1);
+		else if (text === '-') screen.move(screen.zoom - 1);
 	}
 
 	openSide(tab) {
@@ -1164,7 +1459,7 @@ export class Chat {
 
 	async listKey(text, k) {
 		const { level, rows } = this;
-		if ((k.name === 'left' || k.name === 'right') && !this.gifs) {
+		if ((k.name === 'left' || k.name === 'right') && !this.extra) {
 			const i = TABS.findIndex(([id]) => id === this.tab) + (k.name === 'left' ? 2 : 1);
 			this.show(TABS[i % 3][0]);
 		} else if (k.name === 'up' || k.name === 'down') {
@@ -1176,7 +1471,7 @@ export class Chat {
 			await this.choose(rows[level.index]);
 		} else if (k.name === 'escape' || (k.name === 'backspace' && !level.filter)) {
 			if (level.filter) level.filter = '';
-			else if (this.gifs) this.gifs = null;
+			else if (this.extra) this.extra = null;
 			else if (this.tab === 'channels') this.show('servers');
 		} else if (k.name === 'delete') {
 			const x = rows[level.index];
@@ -1222,6 +1517,7 @@ export class Chat {
 	async mouse(button, x, y) {
 		if (button === 64 || button === 65) {
 			const by = button === 64 ? 1 : -1;
+			if (this.overlay?.watch) return void this.call?.watch?.screen.move(this.call.watch.screen.zoom + by);
 			if (this.overSide(x)) {
 				if (this.sideTab === 'keys') this.sideTop -= by * WHEEL;
 				else if (['people', 'calls'].includes(this.sideTab)) this.movePeople(-by * WHEEL);
@@ -1238,6 +1534,7 @@ export class Chat {
 			if (!this.channel || this.overlay) return;
 			this.picked = '';
 			if (by > 0 && this.scroll + this.height >= this.total) await this.older();
+			if (by < 0 && this.scroll <= WHEEL) await this.newer();
 			this.scroll = Math.max(0, this.scroll + by * WHEEL);
 			return;
 		}
@@ -1252,6 +1549,7 @@ export class Chat {
 		const { menu } = this.overlay ?? {};
 		const inChat = x >= this.listWidth && !(this.sideWidth && x >= this.size.cols - SIDE);
 		if (menu && button === 0 && inChat && y > 2 && menu.items[y - 3 + menu.top]) return this.runAction(menu.items[y - 3 + menu.top]);
+		if (this.overlay?.watch) return;
 		if (this.overlay) return this.closeOverlay();
 		if (button === 2) return this.rightClick(x, y);
 		if (y > this.height) return void (y === this.size.rows - 1 && (this.focus = 'write'));
@@ -1270,7 +1568,7 @@ export class Chat {
 		if (x < this.listWidth) {
 			this.focus = 'list';
 			if (y === 0) {
-				if (this.gifs) return void (this.gifs = null);
+				if (this.extra) return void (this.extra = null);
 				let end = 0;
 				for (const [id, name] of TABS) if (x < (end += name.length + 2)) return this.show(id);
 				return;
@@ -1284,6 +1582,7 @@ export class Chat {
 		}
 		const hit = this.view?.[y - 1];
 		if (!hit?.id) return;
+		if (hit.thread) return this.openThread(hit.thread);
 		if (hit.media?.url) return hit.media.image && hit.media.kind !== 'video' && hit.media.kind !== 'link' ? this.enlarge(hit.media) : this.openMedia(hit.media);
 		this.focus = 'messages';
 		this.picked = hit.id;
@@ -1320,7 +1619,11 @@ export class Chat {
 			this.picked = this.messages[now < 0 ? this.messages.length - 1 : Math.max(0, now - 1)]?.id ?? '';
 			return;
 		}
-		if (k.name === 'down') return void (this.picked = this.messages[Math.min(this.messages.length - 1, i + 1)]?.id ?? '');
+		if (k.name === 'down') {
+			if (i === this.messages.length - 1) await this.newer();
+			return void (this.picked = this.messages[Math.min(this.messages.length - 1, i + 1)]?.id ?? '');
+		}
+		if (k.name === 'escape' && this.away) return this.openChannel(this.channel);
 		if (k.name === 'escape') return void ((this.focus = 'write'), (this.picked = ''), (this.scroll = 0));
 		if (!m) return;
 		const mine = m.author.id === this.me.id;
@@ -1379,6 +1682,7 @@ export class Chat {
 		return this.size.cols >= SIDE_FROM;
 	}
 	get sideTab() {
+		if (this.overlay?.watch) return null;
 		return this.side === undefined ? (this.wide ? 'keys' : null) : this.side;
 	}
 	get sideWidth() {
@@ -1388,6 +1692,7 @@ export class Chat {
 		return !!this.sideTab && (this.wide ? x >= this.size.cols - SIDE : x >= this.listWidth);
 	}
 	get listWidth() {
+		if (this.overlay?.watch) return 0;
 		const { cols } = this.size;
 		return cols < 70 ? (this.focus === 'list' && !this.overlay ? cols : 0) : Math.max(28, Math.min(36, Math.floor((cols - this.sideWidth) / 3)));
 	}
@@ -1426,7 +1731,7 @@ export class Chat {
 		this.newServers = new Set(this.unread.values());
 		const marks = { servers: [...this.newServers].some(Boolean), direct: this.newServers.has('') };
 		const bar = TABS.map(([id, name]) => [id === this.tab ? 'pick' : marks[id] ? 'unread' : 'dim', `${marks[id] ? '*' : ' '}${name} `]);
-		const out = [this.gifs ? [['pick', ' Back ']] : bar, [['bold', ` ${title}`], ['warn', filter ? `  search: ${filter}` : '']]];
+		const out = [this.extra ? [['pick', ' Back ']] : bar, [['bold', ` ${title}`], ['warn', filter ? `  search: ${filter}` : '']]];
 		const room = rows - 1;
 		const top = (this.top = Math.max(0, Math.min(index - Math.floor(room / 2), items.length - room)));
 		for (let r = 0; r < room; r++) {
@@ -1511,7 +1816,8 @@ export class Chat {
 	chatPane(rows) {
 		this.view = [];
 		if (this.overlay) {
-			const { menu, pic } = this.overlay;
+			const { menu, pic, watch } = this.overlay;
+			if (watch) return this.watchPane(rows);
 			if (menu) {
 				menu.top = Math.max(0, menu.index - (rows - 3));
 				return [[], [['bold', `  ${menu.title}`]], ...menu.items.map((a, i) => [['', '  '], [i === menu.index ? 'pick' : a.danger ? 'bad' : '', ` ${a.label} `]]).slice(menu.top)];
@@ -1540,13 +1846,22 @@ export class Chat {
 		});
 	}
 
+	watchPane(rows) {
+		const w = this.call?.watch;
+		if (!w) return [];
+		const cols = this.chatWidth;
+		w.screen.fit(cols, rows);
+		const lines = w.screen.lines(this.pictures.deep);
+		if (!lines) return [[], [['dim', '  Waiting for the picture...']]];
+		return lines.slice(0, rows).map((l) => (w.screen.last.cols <= cols ? [['', l, w.screen.last.cols]] : []));
+	}
 	callBar() {
 		const { call } = this;
 		const off = call.mute || call.deaf;
 		this.spots = [];
 		const line = [['', ' ']];
 		let at = 1;
-		for (const [style, name, run] of [['pick', off ? ' Unmute ' : ' Mute ', () => this.toggleMute()], ['bad', ' Leave ', () => call.end()]]) {
+		for (const [style, name, run] of [['pick', off ? ' Unmute ' : ' Mute ', () => this.toggleMute()], ['bad', ' Leave ', () => call.end()], ...(call.share ? [['bad', ' Stop sharing ', () => call.unshare()]] : []), ...(call.watch && !this.overlay?.watch ? [['pick', ' Watch ', () => void (this.overlay = { watch: true })]] : [])]) {
 			this.spots.push({ from: at, to: at + name.length, run });
 			line.push([style, name], ['', ' ']);
 			at += name.length + 1;
@@ -1554,8 +1869,9 @@ export class Chat {
 		if (call.state !== 'on') return [...line, ['warn', ` Joining ${call.item.label}...`]];
 		const s = Math.floor((Date.now() - call.since) / 1000);
 		const time = `${s >= 3600 ? `${Math.floor(s / 3600)}:` : ''}${String(Math.floor(s / 60) % 60).padStart(s >= 3600 ? 2 : 1, '0')}:${String(s % 60).padStart(2, '0')}`;
-		const mic = call.deaf ? ['bad', '  sound off'] : call.mute ? ['bad', '  mic off'] : [call.isSpeaking(this.me.id) ? 'mine' : 'dim', '  mic on'];
-		return [...line, mic, ['bold', `  ${call.item.label}`], ['dim', `  ${time}`]];
+		const live = call.share ? ['unread', `  LIVE, ${call.share.stream.viewers} watching`] : ['', ''];
+		const mic = call.deaf ? ['bad', '  sound off'] : call.mute ? ['bad', '  mic off'] : [call.isSpeaking(this.me.id) ? 'mine' : 'dim', this.settings.hold ? '  hold F10 to talk' : '  mic on'];
+		return [...line, mic, ['bold', `  ${call.item.label}`], ['dim', `  ${time}`], live];
 	}
 	writing(max) {
 		const show = (g) => (g === '\n' ? '\u21b5' : g);
@@ -1574,7 +1890,8 @@ export class Chat {
 		const list = listW ? this.listPane(rows) : [];
 		const c = this.channel;
 		const state = { live: '', connecting: '  connecting...', refused: '  not connected' }[this.live];
-		const chat = [[['bold', c ? ` ${c.mark ?? '#'} ${c.label}` : ' discord-cli'], ['warn', state], ['mine', c ? this.inCall(c) : ''], ['dim', this.scroll ? '  (older messages)' : '']], ...this.chatPane(rows)];
+		const seen = this.overlay?.watch && this.call?.watch;
+		const chat = [seen ? [['bold', ` ${nameOf(this.userOf(seen.user))}'s ${seen.kind}`], ['dim', seen.screen.zoom > 1 ? `  zoom ${seen.screen.zoom}x` : '']] : [['bold', c ? ` ${c.mark ?? '#'} ${c.label}` : ' discord-cli'], ['warn', state], ['mine', c ? this.inCall(c) : ''], ['dim', this.scroll || this.away ? '  (older messages)' : '']], ...this.chatPane(rows)];
 		const sideW = this.sideWidth;
 		const side = this.sideTab ? this.sidePane(rows, sideW || chatW) : [];
 		const line = '\x1b[90m|\x1b[0m';

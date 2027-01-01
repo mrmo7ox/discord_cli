@@ -144,8 +144,35 @@ export async function allChannels(token, guildId, myId) {
 	return guild?.roles && member?.roles ? list.filter((c) => canView(guild, { ...member, user: { id: myId } }, c)) : list;
 }
 
-export const messages = (token, channel, { before, after } = {}) =>
-	request(token, `/channels/${channel}/messages?limit=50${before ? `&before=${before}` : ''}${after ? `&after=${after}` : ''}`);
+export const messages = (token, channel, { before, after, around } = {}) =>
+	request(token, `/channels/${channel}/messages?limit=50${before ? `&before=${before}` : ''}${after ? `&after=${after}` : ''}${around ? `&around=${around}` : ''}`);
+
+async function indexed(token, path) {
+	for (let i = 0; i < 4; i++) {
+		const r = await request(token, path);
+		if (r?.code !== 110000) return r;
+		await new Promise((done) => setTimeout(done, Math.min(5, r.retry_after || 1) * 1000));
+	}
+	throw new UserError('Discord is still preparing the search here. Try again in a minute.');
+}
+export const threads = (token, channel, offset = 0) =>
+	indexed(token, `/channels/${channel}/threads/search?sort_by=last_message_time&sort_order=desc&limit=25&offset=${offset}`);
+export const newPost = (token, channel, name, content) =>
+	request(token, `/channels/${channel}/threads?use_nested_fields=true`, { body: { name, auto_archive_duration: 4320, message: { content } } });
+export const newThread = (token, channel, name, message) =>
+	request(token, `/channels/${channel}${message ? `/messages/${message}` : ''}/threads`, { body: { name, auto_archive_duration: 4320, ...(message ? {} : { type: 11 }) } });
+export async function search(token, { guild, channel, words, author, offset = 0 }) {
+	const q = new URLSearchParams({ offset: String(offset) });
+	if (words) q.set('content', words);
+	if (author) q.set('author_id', author);
+	if (guild && channel) q.set('channel_id', channel);
+	const r = await indexed(token, `${guild ? `/guilds/${guild}` : `/channels/${channel}`}/messages/search?${q}`);
+	return { total: r.total_results ?? 0, list: (r.messages ?? []).map((part) => part.find((m) => m.hit) ?? part[0]).filter(Boolean), channels: [...(r.threads ?? []), ...(r.channels ?? [])] };
+}
+export async function pins(token, channel, before) {
+	const r = await request(token, `/channels/${channel}/messages/pins?limit=50${before ? `&before=${encodeURIComponent(before)}` : ''}`);
+	return { list: r.items ?? [], more: !!r.has_more };
+}
 
 export function sendMessage(token, channel, { content = '', reply, file } = {}) {
 	const body = { content, nonce: nonce(), tts: false, ...(reply ? { message_reference: { channel_id: channel, message_id: reply } } : {}) };

@@ -26,12 +26,12 @@ function unpack() {
 		process.dlopen(m, join(dir, name));
 		return m.exports;
 	};
-	return { ...open(audify), ...open(davey) };
+	return { ...open(audify), ...open(davey), rnnoise: Buffer.from(getRawAsset('rnnoise.wasm')) };
 }
 
 function installed() {
 	const require = createRequire(import.meta.url);
-	return { ...require('audify'), ...require('@snazzah/davey') };
+	return { ...require('audify'), ...require('@snazzah/davey'), rnnoise: readFileSync(require.resolve('@jitsi/rnnoise-wasm/dist/rnnoise.wasm')) };
 }
 
 export function native() {

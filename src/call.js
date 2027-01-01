@@ -1,5 +1,7 @@
 import { native } from './native.js';
 import { Sound } from './sound.js';
+import { Stream } from './stream.js';
+import { Capture, Screen, SHARE } from './video.js';
 import { Voice } from './voice.js';
 
 const PATIENCE = 20_000;
@@ -7,8 +9,8 @@ const TRIES = 3;
 const LIGHT = 400;
 
 export class Call {
-	constructor({ item, me, gateway, on, mute = false, deaf = false, lib = native(), makeSound = (...a) => new Sound(...a) }) {
-		Object.assign(this, { item, me, gateway, on, mute, deaf, lib, makeSound, channel: item.id, guild: item.guild ?? null, state: 'joining', tries: 0 });
+	constructor({ item, me, gateway, on, mute = false, deaf = false, lib = native(), settings = {}, makeSound = (...a) => new Sound(...a), makeScreen = (o) => new Screen(o), makeCapture = (o) => new Capture(o) }) {
+		Object.assign(this, { item, me, gateway, on, mute, deaf, lib, settings, makeSound, makeScreen, makeCapture, channel: item.id, guild: item.guild ?? null, state: 'joining', tries: 0 });
 		this.speaking = new Map();
 	}
 
@@ -30,6 +32,8 @@ export class Call {
 		}
 	}
 	follow(type, d) {
+		this.watch?.stream?.event(type, d);
+		this.share?.stream.event(type, d);
 		if (type === 'READY') {
 			this.unlink();
 			this.joined = false;
@@ -43,6 +47,8 @@ export class Call {
 			if (!this.joined && d.channel_id !== this.channel) return;
 			if (d.channel_id !== this.channel) {
 				this.channel = d.channel_id;
+				this.unwatch();
+				this.unshare();
 				this.on('moved', d.channel_id);
 			}
 			const first = !this.joined;
@@ -75,6 +81,7 @@ export class Call {
 			user: this.me,
 			session: this.gateway.session,
 			lib: this.lib,
+			video: this.plain ? null : 'video',
 			on: (type, data) => voice === this.voice && this.heard(type, data)
 		}));
 		voice.connect();
@@ -87,20 +94,25 @@ export class Call {
 			this.state = 'on';
 			this.since ??= Date.now();
 			if (!this.sound) {
-				this.sound = this.makeSound(this.lib, (opus) => this.say(opus));
+				this.sound = this.makeSound(this.lib, (opus) => this.say(opus), this.settings);
 				Object.assign(this.sound, { mute: this.mute, deaf: this.deaf });
 				this.problems = this.sound.start();
 			}
+			if (this.watch?.kind === 'camera') this.voice.look(this.watch.user);
 			this.on('on');
 		} else if (type === 'audio') {
 			if (!data.quiet) this.light(data.user);
 			this.sound?.hear(data);
+		} else if (type === 'picture') {
+			if (this.watch?.kind === 'camera' && this.watch.user === data.user) this.watch.screen.write(data.data, data.key);
 		} else if (type === 'left') {
+			if (this.watch?.kind === 'camera' && this.watch.user === data) this.unwatch('They left the call.');
 			this.sound?.mixer?.drop(data);
 			this.speaking.delete(data);
 		} else if (type === 'closed') {
 			if (data === 4014 || data === 4022) return this.end('The call ended.');
 			if (data === -1) return this.end("Discord's voice server doesn't answer. A firewall or VPN may be blocking it.");
+			if (data !== -1 && !this.voice.worked) this.plain = true;
 			if (this.tries++ >= TRIES) return this.end('The call was lost.');
 			this.unlink();
 			this.server = null;
@@ -110,6 +122,67 @@ export class Call {
 			this.ask();
 			this.on('on');
 		}
+	}
+
+	watchUser(user, kind) {
+		this.unwatch();
+		const w = (this.watch = { user, kind, stream: null });
+		const mine = (work) => (...a) => w === this.watch && work(...a);
+		w.screen = this.makeScreen({
+			picture: mine(() => this.on('picture')),
+			need: mine(() => (kind === 'camera' ? this.voice : w.stream?.voice)?.beg()),
+			failed: mine((why) => this.unwatch(why))
+		});
+		if (kind === 'camera') {
+			if (this.plain) return this.unwatch("Cameras don't work in this call.");
+			return this.voice?.look(user);
+		}
+		w.stream = new Stream({
+			guild: this.guild, channel: this.channel, owner: user, me: this.me, gateway: this.gateway, lib: this.lib,
+			on: mine((type, data) => {
+				if (type === 'ready') w.stream.voice.look(user);
+				else if (type === 'picture') w.screen.write(data.data, data.key);
+				else if (type === 'audio') this.sound?.hear({ ...data, user: `stream:${data.user}` });
+				else if (type === 'ended') this.unwatch(data);
+			})
+		});
+		w.stream.start();
+	}
+	unwatch(why = '') {
+		const w = this.watch;
+		if (!w) return;
+		this.watch = null;
+		w.screen.stop();
+		w.stream?.end();
+		if (w.kind === 'camera') this.voice?.look(null);
+		this.sound?.mixer?.drop(`stream:${w.user}`);
+		this.on('unwatched', why);
+	}
+	shareScreen(source) {
+		this.unshare();
+		const s = (this.share = { live: false });
+		const mine = (work) => (...a) => s === this.share && work(...a);
+		s.capture = this.makeCapture({ inputs: source.inputs, frame: mine((data) => s.stream.voice?.film(data)), failed: mine((why) => this.unshare(why)) });
+		s.stream = new Stream({
+			guild: this.guild, channel: this.channel, owner: this.me, me: this.me, gateway: this.gateway, lib: this.lib,
+			on: mine((type, data) => {
+				if (type === 'ended') return this.unshare(data);
+				if (type !== 'ready') return;
+				s.stream.voice.show(SHARE);
+				if (!s.live) s.capture.start();
+				s.live = true;
+				this.on('sharing');
+			})
+		});
+		s.stream.start();
+	}
+	unshare(why = '') {
+		const s = this.share;
+		if (!s) return;
+		this.share = null;
+		s.capture.stop();
+		s.stream.end();
+		this.on('unshared', why);
 	}
 
 	light(user) {
@@ -145,6 +218,8 @@ export class Call {
 
 	end(why = '', leave = true) {
 		if (this.state === 'ended') return;
+		this.unwatch();
+		this.unshare();
 		this.state = 'ended';
 		clearTimeout(this.patience);
 		clearTimeout(this.dark);

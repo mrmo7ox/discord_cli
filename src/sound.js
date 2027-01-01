@@ -1,3 +1,5 @@
+import { Denoiser } from './denoise.js';
+
 const RATE = 48000;
 const FRAME = 960;
 const LONGEST = 5760;
@@ -6,6 +8,8 @@ const START = FRAME * 3;
 const MOST = FRAME * 12;
 const HOLD = 20;
 const CHECK = 2000;
+const FIRST_PRESS = 700;
+const NEXT_PRESS = 250;
 const VOIP = 2048;
 const S16 = 2;
 const APIS = { win32: [7], darwin: [1], linux: [4, 2] };
@@ -27,7 +31,7 @@ const bytes = (pcm) => Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
 
 export class Mixer {
 	constructor(lib) {
-		Object.assign(this, { lib, people: new Map() });
+		Object.assign(this, { lib, people: new Map(), gains: {} });
 	}
 	add({ user, opus, seq }) {
 		let p = this.people.get(user);
@@ -62,13 +66,14 @@ export class Mixer {
 	}
 	take(count) {
 		const sum = new Int32Array(count * 2);
-		for (const p of this.people.values()) {
+		for (const [user, p] of this.people) {
 			if (!p.on) {
 				if (!p.size || ++p.waited < 5) continue;
 				p.on = true;
 			}
 			const pcm = this.pull(p, count);
-			for (let i = 0; i < pcm.length; i++) sum[i] += pcm[i];
+			const gain = (this.gains[user.replace('stream:', '')] ?? 100) / 100;
+			for (let i = 0; i < pcm.length; i++) sum[i] += pcm[i] * gain;
 			if (!p.size) Object.assign(p, { on: false, waited: 0 });
 		}
 		return Int16Array.from(sum, (v) => Math.max(-32768, Math.min(32767, v)));
@@ -97,17 +102,53 @@ export class Gate {
 }
 
 export class Sound {
-	constructor(lib, onVoice) {
+	constructor(lib, onVoice, settings = {}) {
 		Object.assign(this, { lib, onVoice, mixer: new Mixer(lib), gate: new Gate(), rest: new Int16Array(0), written: 0, played: 0, captured: 0 });
 		this.encoder = new lib.OpusEncoder(RATE, 1, VOIP);
 		this.encoder.bitrate = 64000;
+		this.held = 0;
+		this.tune(settings, false);
+	}
+	tune({ mic = '', speakers = '', clean = true, hold = false, volumes = {} }, live = true) {
+		const old = this.wish;
+		this.wish = { in: mic, out: speakers };
+		this.hold = hold;
+		this.mixer.gains = volumes;
+		if (!clean) this.denoiser = null;
+		else if (!this.denoiser && this.lib.rnnoise) {
+			try {
+				this.denoiser = new Denoiser(this.lib.rnnoise);
+			} catch {}
+		}
+		const problems = [];
+		for (const [kind, open, text] of [['in', 'startIn', 'the microphone'], ['out', 'startOut', 'the speakers']]) {
+			if (!live || old[kind] === this.wish[kind]) continue;
+			this.close(kind);
+			try {
+				this[open]();
+			} catch {
+				problems.push(text);
+			}
+		}
+		return problems;
+	}
+	press() {
+		const now = Date.now();
+		this.held = now < this.held ? Math.max(this.held, now + NEXT_PRESS) : now + FIRST_PRESS;
+	}
+	devices(kind) {
+		for (const api of APIS[process.platform] ?? [0]) {
+			const list = new this.lib.RtAudio(api).getDevices().filter((d) => d[kind === 'in' ? 'inputChannels' : 'outputChannels'] > 0);
+			if (list.length) return list.map((d) => d.name);
+		}
+		return [];
 	}
 	device(kind) {
 		for (const api of APIS[process.platform] ?? [0]) {
 			const io = new this.lib.RtAudio(api);
 			const id = kind === 'in' ? io.getDefaultInputDevice() : io.getDefaultOutputDevice();
 			const list = io.getDevices().filter((d) => d[kind === 'in' ? 'inputChannels' : 'outputChannels'] > 0);
-			const d = list.find((x) => x.id === id) ?? list[0];
+			const d = list.find((x) => x.name === this.wish[kind]) ?? list.find((x) => x.id === id) ?? list[0];
 			if (d) return { io, id: d.id, name: d.name, channels: kind === 'in' ? 1 : Math.min(2, d.outputChannels), rate: d.sampleRates.includes(RATE) ? RATE : d.preferredSampleRate };
 		}
 		throw new Error('no device');
@@ -183,7 +224,9 @@ export class Sound {
 		this.rest = all.slice(at);
 	}
 	voice(pcm) {
-		const open = this.gate.open(pcm) && !this.mute;
+		if (this.denoiser && !this.mute) pcm = this.denoiser.clean(pcm);
+		const loud = this.gate.open(pcm);
+		const open = (this.hold ? Date.now() < this.held : loud) && !this.mute;
 		this.onVoice(open ? this.encoder.encode(bytes(pcm), FRAME) : null);
 	}
 	hear(packet) {

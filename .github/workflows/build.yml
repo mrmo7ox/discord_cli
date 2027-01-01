@@ -30,7 +30,7 @@ jobs:
           node-version: ${{ matrix.node || 24 }}
           cache: npm
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2t64 libpulse0
+        run: sudo apt-get update && sudo apt-get install -y libasound2t64 libpulse0 ffmpeg
       - run: npm install --no-audit --no-fund
       - run: npm test
       - run: npm run build

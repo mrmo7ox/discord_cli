@@ -75,7 +75,7 @@ export function paint(line, max) {
 }
 
 export const nameOf = (u) => oneLine(u?.global_name || u?.username || 'Someone');
-const SYSTEM = { 1: 'added someone to the group', 2: 'left the group', 3: 'started a call', 6: 'pinned a message', 7: 'joined the server', 8: 'boosted the server' };
+const SYSTEM = { 1: 'added someone to the group', 2: 'left the group', 3: 'started a call', 6: 'pinned a message', 7: 'joined the server', 8: 'boosted the server', 18: 'started a thread' };
 
 export function content(m, channels = new Map()) {
 	if (SYSTEM[m.type]) return SYSTEM[m.type];
@@ -115,6 +115,7 @@ export function media(m) {
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 export function messageLines(m, { before, max, me, channels, place = () => null }) {
+	if (m.type === 21 && m.referenced_message) m = { ...m.referenced_message, id: m.id };
 	const at = timeOf(m.id);
 	const lines = [];
 	const add = (...line) => lines.push({ line });
@@ -135,6 +136,7 @@ export function messageLines(m, { before, max, me, channels, place = () => null 
 		if (pic) for (let row = 0; row < pic.rows; row++) lines.push({ line: [], media: x, pic, row });
 	}
 	for (const s of m.sticker_items ?? []) add(['dim', `  [sticker] ${oneLine(s.name)}`]);
+	if (m.thread) lines.push({ line: [['', '  '], ['link', `[thread] ${oneLine(m.thread.name)}`], ['dim', `  ${m.thread.message_count ?? 0} messages`]], thread: m.thread });
 	if (m.reactions?.length) add(['dim', `  ${m.reactions.map((x) => `${oneLine(x.emoji.name)} ${x.count}`).join('  ')}`]);
 	return lines;
 }

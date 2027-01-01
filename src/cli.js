@@ -207,7 +207,7 @@ async function open() {
 	for (;;) {
 		try {
 			if (!getToken()) await commands.login();
-			if ((await new Chat({ token: getToken() }).run()) === 'logout') commands.logout();
+			if ((await new Chat({ token: getToken(), settings: load().call, save: (call) => update((c) => void (c.call = call)) }).run()) === 'logout') commands.logout();
 			return;
 		} catch (e) {
 			if (e.status !== 401) throw e;

@@ -18,11 +18,14 @@ const G = '11', T = '21', V = '22', HIDDEN = '23', DM = '31';
 const id = (at) => String((BigInt(at) - 1420070400000n) << 22n);
 const calls = [], opened = [], sockets = [], identified = [];
 let server, chat, input, output, done, next = Date.now() - 1000;
-const store = { [T]: [], [DM]: [] };
+const FORUM = '25', POST = '71', THREAD = '72';
+const store = { [T]: [], [DM]: [], [POST]: [], [THREAD]: [] };
+const saved = [];
+let indexing = 1;
 const make = (channel_id, author, content, more = {}) => ({ id: id((next += 1)), channel_id, author, content, type: 0, mentions: [], ...more });
 for (let i = 0; i < 70; i++) store[T].push(make(T, SAM, `old ${i}`));
 
-let sound;
+let sound, view;
 const asked = () => identified.filter((o) => o.op === 4).map((o) => o.d);
 const here = (channel_id, more = {}) => emit('VOICE_STATE_UPDATE', { user_id: '1', channel_id, session_id: 'abc', ...more });
 const hangUp = async () => {
@@ -106,13 +109,25 @@ before(async () => {
 		if (p === `/guilds/${G}`) return reply({ id: G, owner_id: '9', roles: [{ id: G, permissions: '1024' }] });
 		if (p === `/guilds/${G}/members/1`) return reply({ roles: [] });
 		if (p === `/guilds/${G}/channels`)
-			return reply([{ id: '20', type: 4, name: 'talk', position: 0 }, { id: T, type: 0, name: 'general', position: 1, parent_id: '20' }, { id: V, type: 2, name: 'room', position: 0, parent_id: '20' }, { id: HIDDEN, type: 0, name: 'secret', position: 2, permission_overwrites: [{ id: G, allow: '0', deny: '1024' }] }]);
+			return reply([{ id: '20', type: 4, name: 'talk', position: 0 }, { id: T, type: 0, name: 'general', position: 1, parent_id: '20' }, { id: V, type: 2, name: 'room', position: 0, parent_id: '20' }, { id: FORUM, type: 15, name: 'help-desk', position: 3, parent_id: '20' }, { id: HIDDEN, type: 0, name: 'secret', position: 2, permission_overwrites: [{ id: G, allow: '0', deny: '1024' }] }]);
 		if (p === '/users/@me/mentions') return reply([{ ...make('77', { id: '5', username: 'lina' }, 'look <@1>', { mentions: [ME], guild_id: G }), id: id(Date.now() - 3 * 86400000) }]);
 		if (p === '/gifs/search') return reply([{ title: 'Happy cat', url: 'https://tenor.com/view/cat-1' }]);
+		if (p.endsWith('/threads/search')) {
+			if (indexing-- > 0) return reply({ code: 110000, retry_after: 0.01 });
+			const from = Number(url.searchParams.get('offset'));
+			return reply(p.includes(FORUM) ? { threads: [from ? { id: '73', name: 'very old post' } : { id: POST, name: 'my pc is slow' }], has_more: !from } : { threads: [], has_more: false });
+		}
+		if (p.endsWith('/messages/search')) return reply({ total_results: 1, messages: [[{ ...store[T][4], hit: true }]] });
+		if (p.endsWith('/messages/pins')) return reply({ items: [{ pinned_at: 'x', message: store[T][2] }], has_more: false });
+		if (p.endsWith('/threads') && req.method === 'POST') return reply({ id: THREAD, name: JSON.parse(body).name });
 		const m = /^\/channels\/(\d+)\/messages(?:\/(\d+))?/.exec(p);
 		if (m && req.method === 'GET') {
-			const [b, a] = [url.searchParams.get('before'), url.searchParams.get('after')];
-			return reply((store[m[1]] ?? []).filter((x) => (!b || BigInt(x.id) < BigInt(b)) && (!a || BigInt(x.id) > BigInt(a))).slice(a ? 0 : -50).reverse());
+			const [b, a, c] = ['before', 'after', 'around'].map((k) => url.searchParams.get(k));
+			if (c) {
+				const i = store[m[1]].findIndex((x) => x.id === c);
+				return reply(store[m[1]].slice(Math.max(0, i - 3), i + 4).reverse());
+			}
+			return reply((store[m[1]] ?? []).filter((x) => (!b || BigInt(x.id) < BigInt(b)) && (!a || BigInt(x.id) > BigInt(a))).slice(a ? 0 : -50).slice(0, 50).reverse());
 		}
 		if (m && !m[2] && req.method === 'POST') {
 			const data = req.headers['content-type'].startsWith('multipart') ? { content: '', attachments: [{ filename: 'clip.mp4', content_type: 'video/mp4', url: 'https://cdn.discordapp.com/clip.mp4' }] } : JSON.parse(body);
@@ -146,7 +161,7 @@ before(async () => {
 	input = new PassThrough();
 	output = Object.assign(new PassThrough(), { columns: 100, rows: 30 });
 	output.resume();
-	chat = new Chat({ token: 'SECRET', input, output, open: (u) => opened.push(u), voice: { makeSound: () => (sound = { start: () => [], stop: () => (sound.stopped = true), hear() {} }) }, gateway: { firstWait: 20 }, pictures: { get: async (url) => (loads.push(url), url.includes('bad') ? Buffer.from('no') : url.includes('AAAAM') ? GIF : PNG) } });
+	chat = new Chat({ save: (x) => saved.push(structuredClone(x)), token: 'SECRET', input, output, open: (u) => opened.push(u), voice: { makeSound: () => (sound = { start: () => [], stop: () => (sound.stopped = true), hear() {}, tune: (x) => ((sound.tuned = structuredClone(x)), []), press: () => (sound.pressed = true), devices: (kind) => [kind === 'in' ? 'USB Mic' : 'Headphones'] }), makeScreen: (o) => (view = { ...o, zoom: 1, fit: (cols, rows) => (view.size = [cols, rows]), move: (z, ...way) => ((view.zoom = z), (view.way = way)), lines: () => (view.last ? Array(view.size[1]).fill('#'.repeat(view.size[0])) : null), write() {}, stop: () => (view.stopped = true) }) }, gateway: { firstWait: 20 }, pictures: { get: async (url) => (loads.push(url), url.includes('bad') ? Buffer.from('no') : url.includes('AAAAM') ? GIF : PNG) } });
 	done = chat.run();
 	await sees('My Server');
 });
@@ -594,6 +609,129 @@ test('rings, answers, declines, calls, mutes and hangs up', async () => {
 	press('\x1b[19~');
 	await until(() => chat.sideTab === null, 'calls closed');
 	Object.assign(output, { columns: 100, rows: 30 });
+});
+const say = (text) => {
+	chat.overlay = null;
+	chat.focus = 'write';
+	press(`\x15${text}\r`);
+};
+test('opens forums and posts, and starts posts and threads', async () => {
+	chat.enter({ kind: 'guild', id: G, label: 'My Server' });
+	await sees('= help-desk');
+	await chat.choose(chat.rows.find((x) => x.id === FORUM));
+	await sees('> my pc is slow');
+	await chat.rows.find((x) => x.kind === 'more').run();
+	assert.ok(chat.rows.some((x) => x.label === 'very old post') && !chat.rows.some((x) => x.kind === 'more'));
+	press('\r');
+	await until(() => chat.channel.id === POST && chat.focus === 'write', 'the post is open');
+	press('try this\r');
+	await sees('try this');
+	await chat.rows[0].run();
+	await sees('Title of the post');
+	press('my question\r');
+	await sees('Message (Esc cancels)');
+	press('how?\r');
+	await until(() => chat.channel.id === THREAD, 'the new post is open');
+	assert.deepEqual(JSON.parse(calls.findLast((c) => c.path === `/channels/${FORUM}/threads`).body), { name: 'my question', auto_archive_duration: 4320, message: { content: 'how?' } });
+	assert.equal(chat.extra, null);
+
+	const m = make(T, SAM, 'long talk', { thread: { id: POST, name: 'side talk', message_count: 4 } });
+	store[T].push(m);
+	await chat.openChannel(chat.chatOf(T, G));
+	await sees('[thread] side talk  4 messages');
+	click(50, rowOf('[thread] side talk'));
+	await until(() => chat.channel.id === POST, 'the thread is open');
+	await chat.openChannel(chat.chatOf(T, G));
+	const plain = chat.messages.find((x) => !x.thread && x.author.id === SAM.id);
+	chat.messageActions(plain).find((a) => a.label === 'Start a thread').run();
+	press('new talk\r');
+	await until(() => did('POST', `/channels/${T}/messages/${plain.id}/threads`) && chat.channel.id === THREAD, 'a thread from a message');
+	await chat.openChannel(chat.chatOf(T, G));
+	say('/threads');
+	await sees('No threads here yet');
+});
+test('finds messages and pins, jumps there and comes back', async () => {
+	say('/search from:sam old in:here');
+	await sees('Found 1');
+	assert.match(screen(), /Sam: old 4/);
+	press('\r');
+	await until(() => chat.picked === store[T][4].id, 'jumped');
+	await until(() => chat.messages.length === 7, 'the messages around it');
+	assert.equal(chat.away, true);
+	emit('MESSAGE_CREATE', make(T, SAM, 'far away'));
+	await settle();
+	assert.ok(!chat.messages.some((x) => x.content === 'far away'), 'no gap in the chat');
+	const last = chat.messages.at(-1).id;
+	chat.picked = last;
+	press(DOWN);
+	await until(() => chat.messages.length > 7, 'newer messages');
+	assert.equal(chat.messages[7].id, store[T][store[T].findIndex((x) => x.id === last) + 1].id);
+	press('\x1b');
+	await until(() => !chat.away && chat.messages.at(-1)?.id === store[T].at(-1).id, 'back at the newest');
+	say('/pins');
+	await sees('Pinned: general');
+	press('\r');
+	await until(() => chat.picked === store[T][2].id && chat.away, 'jumped to the pin');
+	say('now');
+	await until(() => !chat.away && chat.messages.at(-1)?.content === 'now', 'sending goes to the newest');
+	say('/search');
+	await sees('Write it like /search');
+});
+test('sound settings, volume, hold to talk and watching', async (t) => {
+	const voice = new FakeVoice({ dave: 0, channel: V });
+	await voice.start();
+	t.after(() => voice.stop());
+	await chat.openChannel(chat.chatOf(V, G));
+	say('/call');
+	await until(() => asked().at(-1).channel_id === V, 'asked to join');
+	here(V, { guild_id: G, member: { user: ME } });
+	emit('VOICE_SERVER_UPDATE', { guild_id: G, endpoint: voice.endpoint, token: 'T' });
+	await sees('mic on');
+	say('/sound');
+	await sees('Microphone: automatic');
+	press('\r');
+	await sees('USB Mic');
+	press(DOWN + '\r');
+	await sees('Using USB Mic');
+	assert.equal(sound.tuned.mic, 'USB Mic');
+	assert.equal(saved.at(-1).mic, 'USB Mic');
+	say('/volume ren 50');
+	await sees('ren is at 50%');
+	assert.equal(saved.at(-1).volumes[REN.id], 50);
+	chat.setSound({ hold: true }, '');
+	await sees('hold F10 to talk');
+	press('\x1b[21~');
+	await until(() => sound.pressed, 'talking');
+	chat.setSound({ hold: false }, '');
+	press('\x1b[21~');
+	await sees('mic off');
+	press('\x1b[21~');
+	await sees('mic on');
+
+	say('/watch ren');
+	await sees("isn't sharing");
+	emit('VOICE_STATE_UPDATE', { user_id: REN.id, guild_id: G, channel_id: V, self_stream: true, session_id: 'r' });
+	await until(() => chat.watchActions().length === 1, 'someone shares');
+	chat.call.watchUser(REN.id, 'screen');
+	chat.overlay = { watch: true };
+	await sees('Waiting for the picture');
+	await until(() => identified.findLast((o) => o.op === 20)?.d.stream_key === `guild:${G}:${V}:${REN.id}`, 'asked Discord for the screen');
+	view.last = { cols: 100 };
+	view.picture();
+	await sees('#'.repeat(100));
+	assert.match(screen(), /ren's screen/);
+	press('+');
+	await until(() => view.zoom === 2, 'zoomed');
+	press('\x1b[C');
+	await until(() => view.way[0] > 0, 'moved');
+	press('\t');
+	await sees(' Watch ');
+	assert.match(screen(), /Back|Servers/);
+	click(screen().split('\n').at(-3).indexOf(' Watch ') + 2, 28);
+	await sees('#'.repeat(100));
+	press('\x1b');
+	await until(() => view.stopped && !chat.overlay, 'stopped');
+	await hangUp();
 });
 test('right-click actions on messages: nothing is deleted without a yes', async () => {
 	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === T));

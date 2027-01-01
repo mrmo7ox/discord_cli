@@ -3,6 +3,7 @@ import { createSocket } from 'node:dgram';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { seal, unseal } from '../src/cipher.js';
+import { Frames, join, pack } from '../src/h264.js';
 
 const { DAVESession, OpusEncoder, OpusDecoder } = { ...createRequire(import.meta.url)('audify'), ...createRequire(import.meta.url)('@snazzah/davey') };
 const u16 = (n) => Buffer.from([n >> 8, n & 255]);
@@ -43,6 +44,8 @@ function commitLength(b) {
 export class FakeVoice {
 	constructor({ dave = 1, mode = 'aead_aes256_gcm_rtpsize', channel, friend = '2' }) {
 		Object.assign(this, { dave, mode, channel, friend, seen: [], heard: [], plain: 0, key: randomBytes(32), seq: 0, rtp: 100, count: 0, step: 0, epoch: 0 });
+		Object.assign(this, { films: [], controls: [], shot: 500, drop: 0, kept: new Map() });
+		this.frames = new Frames({ frame: (data, key) => this.films.push({ data: this.dave ? this.mls.decrypt('1', 1, data) : data, key }), lost: (seqs) => this.ask(205, seqs.flatMap((s) => [u16(s), u16(0)])), need() {} });
 		this.encoder = new OpusEncoder(48000, 2, 2048);
 		this.decoder = new OpusDecoder(48000, 2);
 		const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
@@ -92,7 +95,7 @@ export class FakeVoice {
 	}
 	text({ op, d }) {
 		this.seen.push({ op, d });
-		if (op === 0) this.json(2, { ssrc: 7, ip: '127.0.0.1', port: this.udp.address().port, modes: [this.mode] });
+		if (op === 0) this.json(2, { ssrc: 7, ip: '127.0.0.1', port: this.udp.address().port, modes: [this.mode], streams: [{ type: 'video', rid: '100', quality: 100, ssrc: 8, rtx_ssrc: 10 }] });
 		else if (op === 1) {
 			this.json(4, { mode: this.mode, secret_key: [...this.key], dave_protocol_version: this.dave });
 			if (this.dave) this.raw(25, this.sender);
@@ -115,6 +118,7 @@ export class FakeVoice {
 	join() {
 		this.json(11, { user_ids: [this.friend] });
 		this.json(5, { user_id: this.friend, ssrc: 9, speaking: 1 });
+		this.json(12, { user_id: this.friend, audio_ssrc: 9, video_ssrc: 20, streams: [{ ssrc: 20, rtx_ssrc: 21, rid: '100', quality: 100, active: true }] });
 		if (!this.dave) return;
 		this.mls = new DAVESession(1, this.friend, this.channel);
 		this.mls.setExternalSender(this.sender);
@@ -127,7 +131,7 @@ export class FakeVoice {
 		this.raw(27, Buffer.concat([Buffer.from([0]), vec(Buffer.concat([start, content, vec(signature)]))]));
 	}
 	packet(m, from) {
-		if (m.length === 74) {
+		if (m.length === 74 && m.readUInt16BE(0) === 1) {
 			this.peer = from;
 			const back = Buffer.alloc(74);
 			back.writeUInt16BE(2, 0);
@@ -136,6 +140,20 @@ export class FakeVoice {
 			return this.udp.send(back, from.port, from.address);
 		}
 		if (m.length < 20) return;
+		if (m[1] >= 200 && m[1] <= 206) {
+			const body = unseal(this.mode, this.key, m, 8);
+			this.controls.push({ type: m[1], kind: m[0] & 31, body });
+			if (m[1] === 205) for (let i = 4; i < body.length; i += 4) this.again(body.readUInt16BE(i));
+			return;
+		}
+		const type = m[1] & 127;
+		if (type === 101 || type === 102) {
+			let data = unseal(this.mode, this.key, m, 16).subarray(4);
+			let seq = m.readUInt16BE(2);
+			if (type === 101 && this.drop && !--this.drop) return;
+			if (type === 102) [seq, data, this.repaired] = [data.readUInt16BE(0), data.subarray(2), true];
+			return this.frames.add(seq, m.readUInt32BE(4), !!(m[1] & 128), data);
+		}
 		let opus = unseal(this.mode, this.key, m, 12);
 		if (opus.length === 3) return void (this.silence = true);
 		try {
@@ -151,6 +169,28 @@ export class FakeVoice {
 		if (this.dave) opus = this.mls.encryptOpus(opus);
 		const header = Buffer.concat([Buffer.from([0x90, 0x78]), u16(++this.rtp), u32(this.rtp * 960), u32(9), Buffer.from([0xbe, 0xde, 0, 1])]);
 		this.udp.send(seal(this.mode, this.key, ++this.count, header, Buffer.concat([Buffer.alloc(4, 1), opus])), this.peer.port, this.peer.address);
+	}
+	ask(type, parts) {
+		const body = Buffer.concat([u32(8), ...parts]);
+		const header = Buffer.concat([Buffer.from([0x81, type]), u16((body.length + 4) / 4), u32(1)]);
+		this.udp.send(seal(this.mode, this.key, ++this.count, header, body), this.peer.port, this.peer.address);
+	}
+	film(frame, lose = -1) {
+		if (this.dave) frame = this.mls.encrypt(1, 4, frame);
+		const time = this.shot * 3000;
+		pack(frame).forEach((data, i, all) => {
+			const p = { seq: ++this.shot & 0xffff, time, last: i === all.length - 1, data };
+			this.kept.set(p.seq, p);
+			if (i !== lose) this.put(101, 20, p.seq, p, data);
+		});
+	}
+	again(seq) {
+		const p = this.kept.get(seq);
+		if (p) this.put(102, 21, (this.re = (this.re ?? 0) + 1), p, Buffer.concat([u16(seq), p.data]));
+	}
+	put(type, ssrc, seq, { time, last }, data) {
+		const header = Buffer.concat([Buffer.from([0x90, type | (last ? 128 : 0)]), u16(seq), u32(time), u32(ssrc), Buffer.from([0xbe, 0xde, 0, 1])]);
+		this.udp.send(seal(this.mode, this.key, ++this.count, header, Buffer.concat([Buffer.alloc(4, 1), data])), this.peer.port, this.peer.address);
 	}
 	stop() {
 		this.socket?.destroy();
@@ -168,4 +208,9 @@ export function pitch(pcm) {
 	let crossings = 0;
 	for (let i = 1; i < s.length; i++) if (s[i - 1] < 0 !== s[i] < 0) crossings++;
 	return (crossings * 48000) / (2 * s.length);
+}
+export function shot(size, key) {
+	const slice = Buffer.from(Array.from({ length: size }, (_, i) => ((i * 7) % 255) | 1));
+	slice[0] = key ? 0x65 : 0x41;
+	return join([...(key ? [Buffer.from([0x67, 0x42, 0xc0, 0x1f, 0xd9]), Buffer.from([0x68, 0xcb, 0x83])] : []), slice]);
 }

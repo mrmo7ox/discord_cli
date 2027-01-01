@@ -1,6 +1,6 @@
 {
   "name": "discord-cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Discord in your terminal",
   "type": "module",
@@ -18,6 +18,7 @@
   "author": "mrmo7ox",
   "repository": "github:mrmo7ox/discord_cli",
   "dependencies": {
+    "@jitsi/rnnoise-wasm": "^0.2.1",
     "@snazzah/davey": "^0.2.3",
     "audify": "^1.10.1"
   },
