@@ -122,7 +122,7 @@ export function messageLines(m, { before, max, me, channels, place = () => null 
 	if (!before || day(timeOf(before.id)) !== day(at)) add(['dim', `--- ${new Date(at).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })} ---`]);
 	const r = m.referenced_message;
 	const same = !lines.length && !r && before?.author.id === m.author.id && at - timeOf(before.id) < 7 * 60_000;
-	if (!same) add([m.author.id === me ? 'mine' : 'name', nameOf(m.author)], ['dim', `  ${clock(at)}`]);
+	if (!same) lines.push({ line: [[m.author.id === me ? 'mine' : 'name', nameOf(m.author)], ['dim', `  ${clock(at)}`]], user: m.author.id });
 	if (r) add(['dim', `  > ${nameOf(r.author)}: ${oneLine(content(r, channels)) || 'file'}`]);
 	const all = media(m);
 	const text = content(m, channels);

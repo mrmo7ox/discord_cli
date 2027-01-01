@@ -56,7 +56,7 @@ async function request(token, path, { method, body, form, timeout = 15000 } = {}
 export async function me(token) {
 	const u = await request(token, '/users/@me');
 	if (u.bot) throw new UserError("This is a bot token. Bots can't use /bump.");
-	return { id: u.id, name: u.global_name || u.username };
+	return { id: u.id, name: u.global_name || u.username, username: u.username, global_name: u.global_name };
 }
 
 export const guilds = async (token) =>
@@ -112,6 +112,7 @@ export const pin = (token, channel, id, on) => request(token, `/channels/${chann
 export const markAllRead = (token, list) =>
 	request(token, '/read-states/ack-bulk', { body: { read_states: list.map(([channel_id, message_id]) => ({ channel_id, message_id, read_state_type: 0 })) } });
 export const mentions = (token) => request(token, '/users/@me/mentions?limit=25&roles=true&everyone=false');
+export const stopRinging = (token, channel) => request(token, `/channels/${channel}/call/stop-ringing`, { body: {} });
 export const openDirect = (token, user) => request(token, '/users/@me/channels', { body: { recipients: [user] } });
 
 const VIEW = 1n << 10n;

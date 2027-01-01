@@ -7,6 +7,7 @@ import { emitKeypressEvents } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import * as api from './api.js';
+import { Calls, signs } from './calls.js';
 import { Gateway } from './gateway.js';
 import { fit, Pictures } from './picture.js';
 import { clean, content, graphemes, media, messageLines, nameOf, oneLine, paint, width, wrap } from './text.js';
@@ -21,9 +22,13 @@ const PICTURE = { cols: 48, rows: 14 };
 const TABS = [['servers', 'Servers'], ['direct', 'Direct'], ['channels', 'Channels']];
 const SIDE = 34;
 const SIDE_FROM = 120;
-const SIDE_TABS = [['keys', 'Keys'], ['news', 'News']];
+const SIDE_TABS = [['keys', 'Keys'], ['people', 'People'], ['calls', 'Calls'], ['news', 'News']];
+const DOTS = { online: ['32', '\u25cf'], idle: ['33', '\u25cf'], dnd: ['31', '\u25cf'], offline: ['dim', '\u25cb'] };
 const SIDE_BAR = SIDE_TABS.reduce((n, [, name]) => n + name.length + 2, 0);
 const NEWS = 100;
+const RING_EVERY = 3000;
+const RING_FOR = 60_000;
+const CALL_ROWS = 300;
 const KEYS = [
 	['EVERYWHERE'],
 	['Mouse', 'click anything'],
@@ -35,6 +40,9 @@ const KEYS = [
 	['F5', 'news, on or off'],
 	['Right-click', 'actions'],
 	['F6', 'actions'],
+	['F7', 'people, on or off'],
+	['F8', 'calls, on or off'],
+	['F9', 'call, join or answer'],
 	['Ctrl+C', 'quit'],
 	['LIST'],
 	['Up Down', 'choose'],
@@ -61,14 +69,17 @@ const KEYS = [
 	['/gif WORDS', 'send a GIF'],
 	['/join LINK', 'server invite'],
 	['/friend NAME', 'add a friend'],
-	['/voice', 'open voice room'],
+	['/call', 'call, or join the call'],
+	['/join', 'join the active call'],
 	['/help', 'this list'],
 	['/logout', 'delete the token'],
 	['/quit', 'quit'],
 	['//text', 'starts with one /'],
 	['SIGNS'],
 	['#  ~  =', 'text, voice, forum'],
-	['*', 'something new']
+	['*', 'something new'],
+	['\u25cf', 'green online, yellow away'],
+	['\u25cf \u25cb', 'red busy, empty offline']
 ];
 
 export function openUrl(address) {
@@ -116,6 +127,10 @@ export class Chat {
 		this.sideTop = 0;
 		this.news = [];
 		this.newsAt = 0;
+		this.peopleAt = 0;
+		this.calls = new Calls();
+		this.status = new Map();
+		this.members = { guild: '', items: [], online: 0 };
 		this.newsSeen = true;
 		this.sending = 0;
 		this.queue = Promise.resolve();
@@ -164,6 +179,8 @@ export class Chat {
 			this.ended = true;
 			clearInterval(timer);
 			clearTimeout(this.soon);
+			clearTimeout(this.later);
+			clearInterval(this.bell);
 			clearTimeout(this.nextFrame);
 			this.gateway.stop();
 			input.off('data', read);
@@ -202,6 +219,24 @@ export class Chat {
 		const same = chosen ? items.findIndex((x) => x.id === chosen) : -1;
 		Object.assign(t, { items, index: Math.max(0, same >= 0 ? same : items.findIndex((x) => x.kind !== 'heading')) });
 		if (title !== undefined) Object.assign(t, { title, filter: '' });
+		this.placePeople(tab);
+	}
+	placePeople(tab) {
+		if (tab === 'servers') return;
+		const t = this.tabs[tab];
+		const chosen = (t === this.level ? this.rows : t.items)[t.index];
+		const items = t.items.filter((x) => !x.inside);
+		t.items = items.flatMap((x) => [x, ...(x.kind === 'channel' ? this.calls.people(x.id).map((s) => ({ kind: 'heading', inside: true, state: s, label: this.insideLabel(s) })) : [])]);
+		const list = t === this.level ? this.rows : t.items;
+		const i = list.findIndex((x) => x === chosen);
+		if (i >= 0) t.index = i;
+	}
+	userOf(id) {
+		return id === this.me.id ? this.me : (this.calls.users.get(id) ?? this.tabs.direct.items.flatMap((x) => x.users ?? []).find((u) => u.id === id) ?? { id });
+	}
+	insideLabel(s) {
+		const extra = signs(s);
+		return `${nameOf(this.userOf(s.user_id))}${s.user_id === this.me.id ? ' (you)' : ''}${extra ? `  ${extra}` : ''}`;
 	}
 	show(tab) {
 		this.gifs = null;
@@ -243,8 +278,9 @@ export class Chat {
 		chats.sort((a, b) => (newest(a) < newest(b) ? 1 : -1));
 		const known = new Set(chats.filter((c) => c.type === 1).map((c) => c.recipients?.[0]?.id));
 		const others = friends.filter((u) => !known.has(u.id)).map((u) => ({ kind: 'friend', id: u.id, label: nameOf(u), mark: '@', users: [u] }));
-		others.sort((a, b) => a.label.localeCompare(b.label));
+		others.sort((a, b) => this.isOnline(b.id) - this.isOnline(a.id) || a.label.localeCompare(b.label));
 		this.fill('direct', [...chats.map((c) => this.direct(c)), ...(others.length ? [{ kind: 'heading', label: 'FRIENDS' }, ...others] : [])]);
+		this.nameRing();
 		this.drawSoon();
 	}
 
@@ -287,6 +323,8 @@ export class Chat {
 		for (const c of list) this.names.set(c.id, c.name);
 		const items = this.channelRows(list, id);
 		this.rooms.set(id, { at: Date.now(), items });
+		for (const [room, x] of this.calls.rooms) if (x.guild === id) this.calls.rooms.delete(room);
+		for (const x of items) if (x.voice) this.calls.rooms.set(x.id, { name: x.label, guild: id });
 		if (this.server !== id) return;
 		this.fill('channels', items);
 		this.say(items.length ? '' : 'No channels you can see in this server.');
@@ -309,6 +347,8 @@ export class Chat {
 	chatOf(id, guild) {
 		const known = this.tabs.direct.items.find((x) => x.kind === 'channel' && x.id === id) ?? [...this.rooms.values()].flatMap((r) => r.items).find((x) => x.id === id);
 		if (known) return known;
+		const room = this.calls.rooms.get(id);
+		if (room) return { kind: 'channel', id, guild: room.guild, mark: '~', label: oneLine(room.name), voice: true };
 		const server = this.tabs.servers.items.find((x) => x.id === guild)?.label;
 		return { kind: 'channel', id, guild, mark: guild ? '#' : '@', label: oneLine(this.names.get(id) ?? server ?? 'chat') };
 	}
@@ -347,9 +387,6 @@ export class Chat {
 		} else if (type === 'RELATIONSHIP_REMOVE') {
 			this.people.delete(d.id);
 			this.loadDirect().catch(() => {});
-		} else if (type === 'CALL_CREATE') {
-			const item = this.chatOf(d.channel_id);
-			this.report({ who: item.label, text: 'is calling. Open it to answer in the browser.', url: `https://discord.com/channels/@me/${d.channel_id}` });
 		} else if (type === 'GUILD_DELETE' && !d.unavailable) {
 			const server = this.tabs.servers.items.find((x) => x.id === d.id);
 			if (!server) return;
@@ -363,13 +400,106 @@ export class Chat {
 		}
 	}
 
+	linkOf(x) {
+		return `https://discord.com/channels/${x.guild ?? '@me'}/${x.id}`;
+	}
+	callerOf(call) {
+		const item = this.chatOf(call.id);
+		const first = this.calls.people(call.id).find((s) => s.user_id !== this.me.id);
+		const who = first && this.userOf(first.user_id);
+		return { item, who: who?.username ? nameOf(who) : item.label };
+	}
+	callEvent(type, d) {
+		if (type === 'READY' && !this.me.id && d.user) this.me = { ...d.user, name: nameOf(d.user) };
+		if (!this.calls.event(type, d, this.me.id)) return;
+		this.callsMoved = true;
+		this.soonAgain();
+		for (const n of this.news) {
+			if (!n.on) continue;
+			if (this.calls.people(n.ring).some((s) => s.user_id === this.me.id)) n.joined = true;
+			const call = this.calls.private.get(n.ring);
+			if (!call) Object.assign(n, { on: false, text: n.joined ? 'called' : 'called, you missed it' });
+			else if (!call.ringing.includes(this.me.id)) n.text = 'called';
+		}
+		const now = this.calls.ringing(this.me.id);
+		if (now?.id === this.ring?.id) return;
+		this.stopBell();
+		if (!now) return;
+		this.ring = { id: now.id };
+		this.nameRing();
+		const { who, item } = this.ring;
+		this.news = this.news.filter((n) => !(n.on && n.ring === now.id));
+		this.report({ who, text: item.group ? `is calling ${item.label}` : 'is calling you', item, ring: now.id, on: true });
+		this.say('');
+		const from = Date.now();
+		this.bell = setInterval(() => (Date.now() - from > RING_FOR ? this.hush(now.id) : this.output.write('\x07')), RING_EVERY);
+	}
+	nameRing() {
+		const { ring } = this;
+		if (!ring) return;
+		const { item, who } = this.callerOf(ring);
+		Object.assign(ring, { item, who, text: `${who} is calling${item.group ? ` ${item.label}` : ''}` });
+		const line = this.news.find((n) => n.on && n.ring === ring.id);
+		if (line) Object.assign(line, { item, who });
+	}
+	stopBell() {
+		clearInterval(this.bell);
+		this.ring = null;
+	}
+	hush(id) {
+		const call = this.calls.private.get(id);
+		if (call) call.quiet = true;
+		if (this.ring?.id === id) this.stopBell();
+		this.drawSoon();
+	}
+	markRing(id, text) {
+		const line = this.news.find((n) => n.ring === id && n.on);
+		if (line) Object.assign(line, { on: false, text });
+	}
+	joinCall(x) {
+		this.open(this.linkOf(x));
+		const ringing = this.ring?.id === x.id;
+		if (ringing) {
+			this.markRing(x.id, 'called');
+			this.hush(x.id);
+		}
+		this.say(ringing ? 'Opened in the browser. Accept the call there.' : x.voice || this.calls.active(x.id) ? 'Opened in the browser. Press Join there.' : 'Opened in the browser. Press the phone button there.');
+	}
+	async declineCall(id) {
+		await api.stopRinging(this.token, id);
+		this.markRing(id, 'called, you declined');
+		this.hush(id);
+		this.say('Call declined.');
+	}
+	callLabel(x) {
+		if (this.ring?.id === x.id) return 'Answer in the browser';
+		if (x.voice) return 'Join the voice room in the browser';
+		return this.calls.active(x.id) ? 'Join the call in the browser' : 'Call in the browser';
+	}
+	joinActive() {
+		const here = this.channel;
+		if (this.ring) return this.joinCall(this.ring.item);
+		if (here && this.calls.active(here.id)) return this.joinCall(here);
+		const all = this.callRows().flatMap((r) => (r.item ? [r.item] : []));
+		const near = all.filter((x) => !x.guild || x.guild === (here?.guild ?? this.server));
+		const list = near.length ? near : all;
+		if (!list.length) throw new UserError('No call is going on. Open a friend, a group or a voice room, then /call.');
+		if (list.length === 1) return this.joinCall(list[0]);
+		return this.openMenu('Which call do you want to join?', list.map((x) => ({ label: `${x.mark} ${x.label}  (${this.calls.people(x.id).length})`, run: () => this.joinCall(x) })));
+	}
+	callMenu(x) {
+		if (!x || (x.guild && !x.voice)) return this.joinActive();
+		return this.openMenu(this.ring?.id === x.id ? this.ring.text : x.label, [
+			{ label: this.callLabel(x), run: () => this.joinCall(x) },
+			...(this.ring?.id === x.id ? [{ label: 'Decline', danger: true, run: () => this.declineCall(x.id) }] : []),
+			{ label: 'Open the chat', run: () => this.choose(x) }
+		]);
+	}
+
 	async openNews(n) {
 		if (!n) return;
+		if (n.ring && this.calls.active(n.ring)) return this.callMenu(n.item);
 		if (n.request) return this.openMenu(nameOf(n.request), this.personActions(n.request));
-		if (n.url) {
-			this.open(n.url);
-			return this.say('Opened in the browser.');
-		}
 		if (!n.item) return;
 		if (!this.wide) this.side = null;
 		return this.choose(n.item);
@@ -498,11 +628,14 @@ export class Chat {
 				...last
 			];
 		if (x.kind === 'friend') return [open, ...this.personActions(x.users[0])];
-		const link = `https://discord.com/channels/${x.guild ?? '@me'}/${x.id}`;
+		const link = this.linkOf(x);
+		const calls = x.kind === 'channel' && (x.voice || !x.guild);
 		return [
 			open,
+			...(calls ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
+			...(this.ring?.id === x.id ? [{ label: 'Decline', danger: true, run: () => this.declineCall(x.id) }] : []),
 			...(x.kind === 'channel' ? [{ label: 'Mark as read', run: () => this.readAll([x.id]) }] : []),
-			{ label: x.voice ? 'Join the voice room in the browser' : 'Open in the browser', run: () => this.open(link) },
+			...(calls ? [] : [{ label: 'Open in the browser', run: () => this.open(link) }]),
 			{ label: 'Copy link', run: () => this.copy(link, 'Link') },
 			...(x.guild ? [{ label: 'Make an invite (7 days) and copy it', run: async () => this.copy(await api.invite(this.token, x.id), 'Invite') }] : []),
 			...last,
@@ -561,6 +694,10 @@ export class Chat {
 				n.request ? this.personActions(n.request) : [{ label: 'Open', run: () => this.openNews(n) }, { label: 'Remove from News', run: () => void (this.news = this.news.filter((x) => x !== n)) }]
 			);
 		}
+		if (this.focus === 'side' && ['people', 'calls'].includes(this.sideTab)) {
+			const row = this.sideList()[this.peopleAt];
+			return row?.item ? this.callMenu(row.item) : this.personMenu(row?.user);
+		}
 		const m = this.focus === 'messages' && this.messages.find((x) => x.id === this.picked);
 		if (m) return this.openMenu(`${nameOf(m.author)}: ${oneLine(content(m, this.names)).slice(0, 60)}`, this.messageActions(m));
 		const x = this.focus === 'list' || !this.channel ? this.rows[this.level.index] : this.channel;
@@ -578,6 +715,8 @@ export class Chat {
 		this.setText(this.drafts.get(c.id) ?? '');
 		Object.assign(this, { channel: { users: [], ...c }, messages: known ?? [], picked: '', scroll: 0, mode: null, overlay: null, all: false, focus: 'write' });
 		const mine = this.channel;
+		this.peopleAt = 1;
+		if (c.guild) this.gateway.subscribe(c.guild, c.id);
 		this.typing.clear();
 		this.unread.delete(c.id);
 		this.say(known ? '' : 'Loading messages...');
@@ -588,7 +727,7 @@ export class Chat {
 		for (const m of list) this.put(m);
 		this.all = list.length < 50;
 		this.seen();
-		this.say(c.voice ? 'Voice room: this is its text chat. /voice opens it in the browser.' : '');
+		this.say(c.voice ? 'Voice room: this is its text chat. F9 joins it in the browser.' : '');
 	}
 
 	put(m) {
@@ -643,6 +782,105 @@ export class Chat {
 		for (const m of list) if (this.channel?.id === id && !this.ended) this.add({ channel_id: id, ...m });
 	}
 
+	statusOf(id) {
+		if (id === this.me.id) return 'online';
+		return this.status.get(id) ?? (this.knowsFriends && this.people.get(id) === 1 ? 'offline' : '');
+	}
+	isOnline(id) {
+		return !['', 'offline'].includes(this.statusOf(id));
+	}
+	setStatus(p) {
+		const id = p?.user?.id ?? p?.user_id;
+		if (id && p.status) this.status.set(id, DOTS[p.status] ? p.status : 'offline');
+	}
+
+	presence(type, d) {
+		if (type === 'READY' || type === 'READY_SUPPLEMENTAL') {
+			if (type === 'READY') this.status.clear();
+			for (const p of [...(d.presences ?? []), ...(d.merged_presences?.friends ?? [])]) this.setStatus(p);
+			this.knowsFriends = true;
+			if (this.loaded) this.loadDirect().catch(() => {});
+		} else if (type === 'PRESENCE_UPDATE') this.setStatus(d);
+		else if (type === 'GUILD_MEMBER_LIST_UPDATE') this.memberList(d);
+		else return false;
+		this.soonAgain();
+		return true;
+	}
+	soonAgain() {
+		this.later ??= setTimeout(() => {
+			this.later = null;
+			if (this.callsMoved) for (const tab of ['direct', 'channels']) this.placePeople(tab);
+			this.callsMoved = false;
+			this.drawSoon();
+		}, 200);
+	}
+
+	memberList(d) {
+		if (d.guild_id !== this.gateway.guild) return;
+		if (this.members.guild !== d.guild_id || this.members.list !== d.id) this.members = { guild: d.guild_id, list: d.id, items: [] };
+		const { items } = this.members;
+		this.members.online = d.online_count ?? this.members.online ?? 0;
+		const row = (x) => {
+			this.setStatus({ ...x?.member?.presence, user: x?.member?.user });
+			return x?.member?.user ?? null;
+		};
+		for (const op of d.ops ?? []) {
+			if (op.op === 'SYNC') op.items.forEach((x, i) => (items[op.range[0] + i] = row(x)));
+			else if (op.op === 'UPDATE') items[op.index] = row(op.item);
+			else if (op.op === 'INSERT') items.splice(op.index, 0, row(op.item));
+			else if (op.op === 'DELETE') items.splice(op.index, 1);
+		}
+		items.length = Math.min(items.length, 200);
+	}
+
+	get crowd() {
+		const c = this.channel;
+		if (c && !c.guild) return [this.me, ...c.users];
+		return this.members.guild === (c?.guild ?? this.server) ? this.members.items.filter(Boolean) : [];
+	}
+	peopleRows() {
+		const all = this.crowd;
+		const part = (title, users) => (users.length ? [{ title }, ...users.map((user) => ({ user }))] : []);
+		const online = all.filter((u) => this.isOnline(u.id));
+		const count = this.channel && !this.channel.guild ? online.length : Math.max(online.length, this.members.online ?? 0);
+		return [...part(`ONLINE ${count}`, online), ...part('OFFLINE', all.filter((u) => !this.isOnline(u.id)))];
+	}
+	callRows() {
+		const rows = [];
+		const add = (x) => rows.push({ item: x }, ...this.calls.people(x.id).map((s) => ({ user: this.userOf(s.user_id), state: s })));
+		const part = (title, list) => {
+			if (!list.length) return;
+			rows.push({ title });
+			list.forEach(add);
+		};
+		const open = new Set([...this.calls.private.keys(), ...[...this.calls.inside.keys()].filter((id) => !this.calls.rooms.has(id) && this.tabs.direct.items.some((x) => x.id === id))]);
+		part('CALLING YOU', this.ring ? [this.ring.item] : []);
+		part('FRIENDS AND GROUPS', [...open].filter((id) => id !== this.ring?.id).map((id) => this.chatOf(id)));
+		const servers = new Map();
+		for (const id of this.calls.inside.keys()) {
+			const room = this.calls.rooms.get(id);
+			if (room) servers.set(room.guild, [...(servers.get(room.guild) ?? []), this.chatOf(id, room.guild)]);
+		}
+		const all = this.tabs.servers.items;
+		for (const g of [...all].sort((a, b) => (b.id === this.server) - (a.id === this.server))) part(g.label.toUpperCase(), servers.get(g.id) ?? []);
+		return rows.slice(0, CALL_ROWS);
+	}
+	sideList() {
+		return this.sideTab === 'calls' ? this.callRows() : this.peopleRows();
+	}
+	movePeople(by) {
+		const rows = this.sideList();
+		const step = Math.sign(by);
+		let i = Math.max(0, Math.min(rows.length - 1, this.peopleAt + by));
+		while (rows[i]?.title) i += i + step < 1 || i + step >= rows.length ? -step : step;
+		if (rows[i]) this.peopleAt = i;
+	}
+	personMenu(u) {
+		if (!u) return this.say('Nothing to do here.');
+		if (u.id === this.me.id) return this.say('That is you.');
+		return this.openMenu(nameOf(u), [{ label: `Write to ${nameOf(u)}`, run: () => this.choose({ kind: 'friend', id: u.id }) }, ...this.personActions(u)]);
+	}
+
 	event(type, d) {
 		if (this.ended) return;
 		if (type === 'STATUS') {
@@ -651,6 +889,8 @@ export class Chat {
 			if (d === 'live') this.catchUp();
 			return this.drawSoon();
 		}
+		this.callEvent(type, d);
+		if (this.presence(type, d)) return;
 		this.notice(type, d);
 		if (type === 'MESSAGE_CREATE') {
 			if (d.channel_id === this.channel?.id) return this.add(d);
@@ -679,6 +919,7 @@ export class Chat {
 		if (i < 0) return void this.loadDirect().catch(() => {});
 		t.items.unshift(...t.items.splice(i, 1));
 		t.index = Math.max(0, t.items.indexOf(chosen));
+		this.placePeople('direct');
 	}
 
 	count(m, emoji, by) {
@@ -746,6 +987,7 @@ export class Chat {
 	async command(name, rest, all) {
 		if (name === 'quit' || name === 'logout') return this.quit(name);
 		if (name === 'help') return this.openSide('keys');
+		if (name === 'join' && !rest) return this.joinActive();
 		if (name === 'join') {
 			const code = /^(?:https?:\/\/)?(?:discord\.gg\/|discord(?:app)?\.com\/invite\/)?([\w-]+)\/?$/.exec(rest)?.[1];
 			if (!code) throw new UserError('Write it like /join discord.gg/abc');
@@ -759,16 +1001,17 @@ export class Chat {
 			this.loadDirect().catch(() => {});
 			return this.say(`Friend request sent to ${who}.`);
 		}
-		if (!['voice', 'file', 'gif'].includes(name)) {
+		if (name === 'voice' || name === 'call') {
+			const x = this.channel;
+			if (this.ring && this.ring.id !== x?.id) return this.callMenu(this.ring.item);
+			return !x || (x.guild && !x.voice) ? this.joinActive() : this.joinCall(x);
+		}
+		if (!['file', 'gif'].includes(name)) {
 			this.setText(all);
 			throw new UserError(`/${name} is not a command here. /help shows them. Use // to send a message that starts with /.`);
 		}
 		if (!this.channel) throw new UserError('Open a chat first.');
-		const { id, guild } = this.channel;
-		if (name === 'voice') {
-			this.open(`https://discord.com/channels/${guild ?? '@me'}/${id}`);
-			return this.say('Open in the browser. Join the room there to talk.');
-		}
+		const { id } = this.channel;
 		if (!rest) throw new UserError(name === 'file' ? 'Write it like /file C:\\Videos\\clip.mp4' : 'Write it like /gif happy cat');
 		if (name === 'gif') {
 			const list = (await api.searchGifs(this.token, rest)).filter((g) => g.url).slice(0, 25);
@@ -798,15 +1041,18 @@ export class Chat {
 		}
 		if (this.pasting) return this.type(k.name === 'return' || k.name === 'enter' ? '\n' : text);
 		if (k.ctrl && k.name === 'c') return this.quit();
+		if (k.name === 'f9' && this.ring) return this.callMenu(this.ring.item);
 		if (this.overlay?.menu) return this.menuKey(k);
 		if (this.overlay) return this.closeOverlay();
 		if (k.name === 'f6') return this.actions();
+		if (k.name === 'f9') return this.callMenu(this.channel);
 		const f = ['f1', 'f2', 'f3'].indexOf(k.name);
 		if (f >= 0) return this.show(TABS[f][0]);
-		if (k.name === 'f4' || k.name === 'f5') return this.toggleSide(k.name === 'f4' ? 'keys' : 'news');
+		const side = { f4: 'keys', f5: 'news', f7: 'people', f8: 'calls' }[k.name];
+		if (side) return this.toggleSide(side);
 		if (k.name !== 'd' && k.name !== 'delete') this.sure = '';
 		if (k.name === 'tab') {
-			const order = ['list', ...(this.channel ? ['messages'] : []), 'write', ...(this.sideTab === 'news' ? ['side'] : [])];
+			const order = ['list', ...(this.channel ? ['messages'] : []), 'write', ...(this.sideTab && this.sideTab !== 'keys' ? ['side'] : [])];
 			this.focus = order[(Math.max(0, order.indexOf(this.focus)) + (k.shift ? order.length - 1 : 1)) % order.length];
 			if (this.focus !== 'messages') this.picked = '';
 			else this.picked = this.messages.at(-1)?.id ?? '';
@@ -830,7 +1076,8 @@ export class Chat {
 		this.side = tab;
 		this.sideTop = 0;
 		this.newsAt = 0;
-		this.focus = tab === 'news' || !this.wide ? 'side' : this.focus;
+		this.peopleAt = 1;
+		this.focus = tab !== 'keys' || !this.wide ? 'side' : this.focus;
 	}
 	closeSide() {
 		this.side = null;
@@ -846,7 +1093,10 @@ export class Chat {
 			if (!this.wide) return this.closeSide();
 			this.focus = 'list';
 		} else if (this.sideTab === 'keys') this.sideTop += by ?? 0;
-		else if (by) this.newsAt = Math.max(0, Math.min(this.news.length - 1, this.newsAt + by));
+		else if (['people', 'calls'].includes(this.sideTab)) {
+			if (by) this.movePeople(by);
+			else if (k.name === 'return') return this.actions();
+		} else if (by) this.newsAt = Math.max(0, Math.min(this.news.length - 1, this.newsAt + by));
 		else if (k.name === 'return') return this.openNews(this.news[this.newsAt]);
 	}
 
@@ -912,6 +1162,7 @@ export class Chat {
 			const by = button === 64 ? 1 : -1;
 			if (this.overSide(x)) {
 				if (this.sideTab === 'keys') this.sideTop -= by * WHEEL;
+				else if (['people', 'calls'].includes(this.sideTab)) this.movePeople(-by * WHEEL);
 				else this.newsAt = Math.max(0, Math.min(this.news.length - 1, this.newsAt - by));
 				return;
 			}
@@ -929,6 +1180,11 @@ export class Chat {
 			return;
 		}
 		if (button !== 0 && button !== 2) return;
+		if (this.ring && y === this.size.rows - 2) {
+			if (x >= 1 && x < 9) return this.joinCall(this.ring.item);
+			if (x >= 10 && x < 19) return this.declineCall(this.ring.id);
+			return;
+		}
 		const { menu } = this.overlay ?? {};
 		const inChat = x >= this.listWidth && !(this.sideWidth && x >= this.size.cols - SIDE);
 		if (menu && button === 0 && inChat && y > 2 && menu.items[y - 3 + menu.top]) return this.runAction(menu.items[y - 3 + menu.top]);
@@ -936,9 +1192,13 @@ export class Chat {
 		if (button === 2) return this.rightClick(x, y);
 		if (y > this.height) return void (y === this.size.rows - 1 && (this.focus = 'write'));
 		const bar = x - (this.size.cols - SIDE_BAR);
-		if (y === 0 && bar >= 0) return this.toggleSide(SIDE_TABS[Math.min(SIDE_TABS.length - 1, Math.floor(bar / (SIDE_BAR / SIDE_TABS.length)))][0]);
+		if (y === 0 && bar >= 0) {
+			let end = 0;
+			return this.toggleSide(SIDE_TABS.find(([, name]) => bar < (end += name.length + 2))[0]);
+		}
 		if (this.overSide(x)) {
 			const i = this.sideRows?.[y - 1];
+			if (['people', 'calls'].includes(this.sideTab)) return this.rightClick(x, y);
 			if (this.sideTab !== 'news' || i === undefined) return;
 			this.newsAt = i;
 			return this.openNews(this.news[i]);
@@ -968,9 +1228,10 @@ export class Chat {
 	rightClick(x, y) {
 		if (y < 1 || y > this.height) return;
 		if (this.overSide(x)) {
-			const i = this.sideTab === 'news' ? this.sideRows?.[y - 1] : undefined;
+			const i = this.sideTab === 'keys' ? undefined : this.sideRows?.[y - 1];
 			if (i === undefined) return;
-			this.newsAt = i;
+			if (['people', 'calls'].includes(this.sideTab)) this.peopleAt = i;
+			else this.newsAt = i;
 			this.focus = 'side';
 		} else if (x < this.listWidth) {
 			const i = this.top + y - 2;
@@ -1107,12 +1368,15 @@ export class Chat {
 		for (let r = 0; r < room; r++) {
 			const x = items[top + r];
 			if (!x) out.push(!items.length && !r ? [['dim', this.tab === 'channels' ? ' Choose a server first.' : ' Nothing here yet.']] : []);
+			else if (x.inside) out.push([['dim', `    ${x.label}`]]);
 			else if (x.kind === 'heading') out.push([['dim', ` ${x.label}`]]);
 			else {
 				const isNew = fresh(x);
 				const chosen = top + r === index;
 				const open = x.id === this.channel?.id || (x.kind === 'guild' && x.id === this.server);
-				out.push([[chosen && this.focus === 'list' ? 'pick' : isNew ? 'unread' : open ? 'bold' : '', `${isNew ? '*' : ' '}${x.mark ? `${x.mark} ` : ''}${x.label}`]]);
+				const style = chosen && this.focus === 'list' ? 'pick' : isNew ? 'unread' : open ? 'bold' : '';
+				const dot = this.tab === 'direct' && !x.group && x.users?.length === 1 && this.dot(x.users[0].id);
+				out.push([[style, isNew ? '*' : ' '], dot || [style, x.mark ?? ''], [style, `${x.mark ? ' ' : ''}${x.label}`], this.callSign(x)]);
 			}
 		}
 		return out;
@@ -1129,13 +1393,42 @@ export class Chat {
 		return ['dim', row ? '' : p.failed ? '(no preview, press o to open)' : 'loading picture...'];
 	}
 
+	inCall(c) {
+		const names = this.calls.people(c.id).map((s) => (s.user_id === this.me.id ? 'you' : nameOf(this.userOf(s.user_id))));
+		return names.length ? `  in call: ${names.slice(0, 4).join(', ')}${names.length > 4 ? ` and ${names.length - 4} more` : ''}` : '';
+	}
+	callSign(x) {
+		if (x.kind !== 'channel') return ['', ''];
+		if (this.ring?.id === x.id) return ['unread', '  calling you'];
+		const n = this.calls.people(x.id).length;
+		return n ? ['mine', x.voice ? `  ${n}` : `  in a call: ${n}`] : ['', ''];
+	}
+	dot(id) {
+		return DOTS[this.statusOf(id)];
+	}
+
 	sidePane(rows, max) {
 		if (this.sideTab === 'keys') {
 			this.sideTop = Math.max(0, Math.min(this.sideTop, KEYS.length - rows));
 			return KEYS.slice(this.sideTop, this.sideTop + rows).map(([key, what]) => (what ? [['name', ` ${key.padEnd(12)}`], ['', what]] : [['dim', ` ${key}`]]));
 		}
-		if (this.awake) this.newsSeen = true;
 		this.sideRows = [];
+		if (['people', 'calls'].includes(this.sideTab)) {
+			const all = this.sideList();
+			if (!all.length && this.sideTab === 'calls') return [[['dim', ' Nobody is in a call right now.']]];
+			if (!all.length) return [[['dim', this.channel || this.server ? ' Open a channel to see its people.' : ' Open a server or a chat first.']]];
+			if (!all[this.peopleAt] || all[this.peopleAt].title) this.peopleAt = all.findIndex((x) => !x.title);
+			const top = Math.max(0, Math.min(this.peopleAt - Math.floor(rows / 2), all.length - rows));
+			return all.slice(top, top + rows).map((x, r) => {
+				if (x.title) return [['dim', ` ${x.title}`]];
+				this.sideRows[r] = top + r;
+				const chosen = this.focus === 'side' && top + r === this.peopleAt ? 'pick' : '';
+				if (x.item) return [[chosen || 'bold', ` ${x.item.mark} ${x.item.label}`], this.ring?.id === x.item.id ? ['unread', '  calling you'] : ['', '']];
+				if (x.state) return [['', '   '], this.dot(x.user.id) ?? ['', ' '], [chosen, ` ${nameOf(x.user)}${x.user.id === this.me.id ? ' (you)' : ''}`], ['dim', `  ${signs(x.state)}`]];
+				return [['', ' '], this.dot(x.user.id) ?? ['', ' '], [chosen, ` ${nameOf(x.user)}`]];
+			});
+		}
+		if (this.awake) this.newsSeen = true;
 		if (!this.news.length) return [[['dim', ' Nothing new yet.']], [['dim', ' Messages, mentions, reactions,']], [['dim', ' friend requests and calls']], [['dim', ' show up here.']]];
 		const today = new Date().toDateString();
 		const all = this.news.flatMap((n, i) => {
@@ -1177,7 +1470,9 @@ export class Chat {
 		while (this.view.length < rows) this.view.unshift({ line: [] });
 		return this.view.map((l) => {
 			const mark = l.id && l.id === this.picked ? ['warn', '| '] : ['', '  '];
-			return l.pic ? [mark, ['', '  '], this.picture(l.pic, l.row)] : [mark, ...l.line];
+			if (l.pic) return [mark, ['', '  '], this.picture(l.pic, l.row)];
+			const dot = l.user && this.dot(l.user);
+			return dot ? [[mark[0], mark[1][0]], dot, ['', ' '], ...l.line] : [mark, ...l.line];
 		});
 	}
 
@@ -1198,11 +1493,11 @@ export class Chat {
 		const list = listW ? this.listPane(rows) : [];
 		const c = this.channel;
 		const state = { live: '', connecting: '  connecting...', refused: '  not connected' }[this.live];
-		const chat = [[['bold', c ? ` ${c.mark ?? '#'} ${c.label}` : ' discord-cli'], ['warn', state], ['dim', this.scroll ? '  (older messages)' : '']], ...this.chatPane(rows)];
+		const chat = [[['bold', c ? ` ${c.mark ?? '#'} ${c.label}` : ' discord-cli'], ['warn', state], ['mine', c ? this.inCall(c) : ''], ['dim', this.scroll ? '  (older messages)' : '']], ...this.chatPane(rows)];
 		const sideW = this.sideWidth;
 		const side = this.sideTab ? this.sidePane(rows, sideW || chatW) : [];
 		const line = '\x1b[90m|\x1b[0m';
-		const fresh = { news: !this.newsSeen };
+		const fresh = { news: !this.newsSeen, calls: !!this.ring };
 		const bar = SIDE_TABS.map(([id, name]) => [id === this.sideTab ? 'pick' : fresh[id] ? 'unread' : 'dim', `${fresh[id] ? '*' : ' '}${name} `]);
 		const out = Array.from({ length: rows + 1 }, (_, r) => {
 			if (listW >= cols) return paint(list[r] ?? [], cols);
@@ -1214,7 +1509,8 @@ export class Chat {
 		for (const [id, t] of this.typing) if (t.until < Date.now()) this.typing.delete(id);
 		const typing = this.typing.size ? `${[...this.typing.values()].map((t) => t.name).join(', ')} is typing...` : '';
 		out.push(paint([['dim', '-'.repeat(cols)]], cols));
-		out.push(paint([[this.note?.style ?? 'dim', ` ${this.note?.text || typing}`]], cols - 1));
+		const { ring } = this;
+		out.push(paint(ring ? [['', ' '], ['pick', ' Answer '], ['', ' '], ['bad', ' Decline '], ['unread', `  ${ring.text}`], this.note?.style === 'bad' ? ['bad', `  ${this.note.text}`] : ['dim', '  (F9)']] : [[this.note?.style ?? 'dim', ` ${this.note?.text || typing}`]], cols - 1));
 		const label = ` ${this.mode ? `${this.mode.label} (Esc cancels)` : this.sending ? 'Sending' : 'Write'}> `;
 		const w = this.writing(cols - width(label) - 1);
 		out.push(paint([[this.focus === 'write' ? 'bold' : 'dim', label], ['', w.text]], cols - 1));

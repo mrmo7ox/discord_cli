@@ -1,6 +1,7 @@
 import { gatewayProperties, gatewayUrl } from './api.js';
 
 const MAX_WAIT = 60_000;
+const CALLS_ON_CONNECT = 1 << 12;
 
 export class Gateway {
 	constructor(token, on, { firstWait = 2000 } = {}) {
@@ -30,6 +31,7 @@ export class Gateway {
 			else
 				this.send(2, {
 					token: this.token,
+					capabilities: CALLS_ON_CONNECT,
 					properties: gatewayProperties(),
 					presence: { status: 'unknown', since: 0, activities: [], afk: false },
 					compress: false
@@ -66,9 +68,10 @@ export class Gateway {
 		this.timer = setTimeout(tick, every * Math.random());
 	}
 
-	subscribe(guild) {
+	subscribe(guild, channel) {
+		if (channel || guild !== this.guild) this.room = channel;
 		this.guild = guild;
-		if (this.canSubscribe) this.send(14, { guild_id: guild, typing: true, activities: false, threads: true, channels: {} });
+		if (this.canSubscribe) this.send(14, { guild_id: guild, typing: true, activities: true, threads: true, channels: this.room ? { [this.room]: [[0, 99]] } : {} });
 	}
 
 	forget() {

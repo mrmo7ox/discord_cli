@@ -22,6 +22,12 @@ const make = (channel_id, author, content, more = {}) => ({ id: id((next += 1)),
 for (let i = 0; i < 70; i++) store[T].push(make(T, SAM, `old ${i}`));
 
 const loads = [];
+const REN = { id: '61', username: 'ren' };
+const READY = {
+	session_id: 'abc',
+	user: ME,
+	guilds: [{ id: G, owner_id: '9', roles: [{ id: G, permissions: '1024' }], members: [{ user: ME, roles: [] }, { user: REN, roles: [] }, { user: { id: '62', username: 'ghost' }, roles: [] }], channels: [{ id: V, type: 2, name: 'room' }, { id: '24', type: 2, name: 'staff room', permission_overwrites: [{ id: G, allow: '0', deny: '1024' }] }], voice_states: [{ user_id: '61', channel_id: V, self_mute: true }, { user_id: '62', channel_id: '24' }] }]
+};
 const click = (x, y) => input.write(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
 const chunk = (name, data) => {
 	const b = Buffer.alloc(data.length + 12);
@@ -117,7 +123,7 @@ before(async () => {
 		socket.on('data', (d) => {
 			rest = unframe(Buffer.concat([rest, d]), (o) => {
 				identified.push(o);
-				if (o.op === 2) socket.write(frame({ op: 0, s: 1, t: 'READY', d: { session_id: 'abc', resume_gateway_url: process.env.DISCORD_GATEWAY_URL } }));
+				if (o.op === 2) socket.write(frame({ op: 0, s: 1, t: 'READY', d: READY }));
 				if (o.op === 6) socket.write(frame({ op: 0, s: 6, t: 'RESUMED', d: {} }));
 			});
 		});
@@ -126,6 +132,7 @@ before(async () => {
 	await new Promise((r) => server.listen(0, '127.0.0.1', r));
 	process.env.DISCORD_API_URL = `http://127.0.0.1:${server.address().port}`;
 	process.env.DISCORD_GATEWAY_URL = `ws://127.0.0.1:${server.address().port}/`;
+	READY.resume_gateway_url = process.env.DISCORD_GATEWAY_URL;
 	input = new PassThrough();
 	output = Object.assign(new PassThrough(), { columns: 100, rows: 30 });
 	output.resume();
@@ -213,7 +220,7 @@ test('pastes several lines without sending, and a wrong command sends nothing', 
 	assert.equal(count(), was);
 	press('\x15');
 });
-test('sends files and GIFs, opens voice rooms and invites', async () => {
+test('sends files and GIFs, opens invites', async () => {
 	const dir = mkdtempSync(join(tmpdir(), 'dc-'));
 	writeFileSync(join(dir, 'clip.mp4'), 'VIDEODATA');
 	press(`/file "${join(dir, 'clip.mp4')}"\r`);
@@ -227,7 +234,7 @@ test('sends files and GIFs, opens voice rooms and invites', async () => {
 	press('\r');
 	await sees('https://tenor.com/view/cat-1');
 	press('/voice\r');
-	await until(() => opened.at(-1) === `https://discord.com/channels/${G}/${T}`, 'voice');
+	await until(() => opened.at(-1) === `https://discord.com/channels/${G}/${V}`, 'joins the only busy room');
 	press('/join discord.gg/abc\r');
 	await until(() => opened.at(-1) === 'https://discord.gg/abc', 'invite');
 	press('/join https://evil.example/x\r');
@@ -244,8 +251,8 @@ test('opens a friend chat, and resumes after a lost connection', async () => {
 	press('\t');
 	await until(() => chat.focus === 'list', 'list');
 	press('\x1b[D');
-	await sees('@ Sam');
-	assert.match(screen(), /FRIENDS[\s\S]*@ zoe/);
+	await sees('\u25cb Sam');
+	assert.match(screen(), /FRIENDS[\s\S]*\u25cb zoe/);
 	assert.doesNotMatch(screen(), /blocked/);
 	press('sam\r');
 	await until(() => chat.channel.id === DM, 'dm');
@@ -372,10 +379,13 @@ test('shows shortcuts and news at the right end', async () => {
 	emit('MESSAGE_REACTION_ADD', { message_id: '1', message_author_id: '1', channel_id: DM, user_id: '2', emoji: { name: 'ok' } });
 	people.push({ id: '8', type: 3, user: { id: '8', username: 'omar' } });
 	emit('RELATIONSHIP_ADD', { id: '8', type: 3, user: { id: '8', username: 'omar' } });
-	emit('CALL_CREATE', { channel_id: DM });
+	emit('CALL_CREATE', { channel_id: DM, ringing: ['1'], voice_states: [{ user_id: '2', channel_id: DM }] });
 	await sees('sent you a friend request');
 	await sees('reacted ok to your message');
-	await sees('is calling');
+	await sees('is calling you');
+	emit('CALL_DELETE', { channel_id: DM });
+	await sees('you missed it');
+	assert.ok(!chat.ring);
 	const at = (text) => screen().split('\n').findIndex((l) => l.includes(text)) + 1;
 	click(120, at('friend request'));
 	await sees('Accept friend request');
@@ -409,6 +419,140 @@ test('stays fast with a long chat', () => {
 	console.log(`one draw: ${each.toFixed(2)} ms`);
 	assert.ok(each < 15);
 });
+test('shows who is online in the list, the chat and the people tab', async () => {
+	const raw = () => chat.frame().lines.join('\n');
+	const green = '\x1b[32m\u25cf\x1b[0m';
+	Object.assign(output, { columns: 140, rows: 30 });
+	chat.show('direct');
+	await chat.openChannel(chat.tabs.direct.items.find((x) => x.id === DM));
+	await until(() => raw().includes('\u25cb\x1b[0m'), 'offline');
+	emit('MESSAGE_CREATE', { ...make(DM, SAM, 'later on'), id: id(Date.now() + 600000) });
+	await sees('later on');
+	emit('PRESENCE_UPDATE', { user: { id: '2' }, status: 'online' });
+	await sees('\u25cf Sam');
+	assert.ok(raw().split(green).length > 2);
+	emit('PRESENCE_UPDATE', { user: { id: '2' }, status: 'dnd' });
+	await until(() => raw().includes('\x1b[31m\u25cf'), 'busy');
+	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === T));
+	await until(() => identified.some((o) => o.op === 14 && o.d.channels[T]), 'asked for members');
+	press('\x1b[18~');
+	await until(() => chat.sideTab === 'people', 'people tab');
+	const member = (id, username, status) => ({ member: { user: { id, username }, presence: { status } } });
+	emit('GUILD_MEMBER_LIST_UPDATE', { guild_id: G, id: 'everyone', online_count: 7, ops: [{ op: 'SYNC', range: [0, 99], items: [{ group: { id: 'online', count: 2 } }, member('41', 'ana', 'online'), member('42', 'bob', 'idle'), member('43', 'cat', 'offline')] }] });
+	await sees('ONLINE 7');
+	assert.match(screen(), /\u25cf ana[\s\S]*\u25cf bob[\s\S]*OFFLINE[\s\S]*\u25cb cat/);
+	emit('GUILD_MEMBER_LIST_UPDATE', { guild_id: G, id: 'everyone', ops: [{ op: 'DELETE', index: 1 }, { op: 'INSERT', index: 1, item: member('44', 'dan', 'online') }] });
+	await until(() => screen().includes('\u25cf dan') && !screen().includes('ana'), 'list changed');
+	emit('GUILD_MEMBER_LIST_UPDATE', { guild_id: '999', id: 'x', ops: [{ op: 'SYNC', range: [0, 99], items: [member('45', 'eve', 'online')] }] });
+	await settle();
+	assert.ok(!screen().includes('eve'));
+	click(115, rowOf('\u25cf dan'));
+	await sees('Write to dan');
+	assert.match(screen(), /Add friend/);
+	press('\x1b');
+	await until(() => !chat.overlay, 'closed');
+	press('\x1b[18~');
+	await until(() => chat.sideTab === null, 'people closed');
+	emit('PRESENCE_UPDATE', { user: { id: '2' }, status: 'offline' });
+	await until(() => chat.statusOf('2') === 'offline', 'offline again');
+	Object.assign(output, { columns: 100, rows: 30 });
+});
+test('shows who is in voice rooms, in the server and in the calls tab', async () => {
+	assert.equal(identified.find((o) => o.op === 2).d.capabilities, 4096);
+	Object.assign(output, { columns: 140, rows: 30 });
+	await chat.openServer(chat.tabs.servers.items.find((x) => x.id === G));
+	await until(() => /~ room  1[\s\S]*ren  muted/.test(screen()), 'people under the room');
+	chat.level.index = chat.rows.findIndex((x) => x.id === V);
+	emit('VOICE_STATE_UPDATE', { guild_id: G, channel_id: V, user_id: '2', member: { user: SAM }, self_stream: true });
+	await until(() => /~ room  2[\s\S]*Sam  live/.test(screen()), 'joined');
+	assert.equal(chat.rows[chat.level.index].id, V);
+	press('\x1b[19~');
+	await until(() => chat.sideTab === 'calls', 'calls tab');
+	assert.match(screen(), /MY SERVER[\s\S]*~ room[\s\S]*ren  muted[\s\S]*Sam  live/);
+	assert.ok(!screen().includes('staff room') && !screen().includes('ghost'));
+	click(112, rowOf('MY SERVER') + 1);
+	await sees('Join the voice room in the browser');
+	press('\r');
+	await until(() => opened.at(-1) === `https://discord.com/channels/${G}/${V}`, 'room opened');
+	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === V));
+	assert.match(screen().split('\n')[0], /room  in call: ren, Sam/);
+	for (const user_id of ['2', '61']) emit('VOICE_STATE_UPDATE', { guild_id: G, channel_id: null, user_id });
+	await sees('Nobody is in a call right now.');
+	await until(() => !/\bren\b/.test(screen().replace(/in call.*/, '')), 'room empty');
+	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === T));
+	press('\x1b[20~');
+	await sees('No call is going on');
+	emit('VOICE_STATE_UPDATE', { guild_id: G, channel_id: V, user_id: '2', member: { user: SAM } });
+	emit('CALL_CREATE', { channel_id: DM, ringing: [], voice_states: [{ user_id: '2' }] });
+	await until(() => chat.calls.active(DM) && chat.calls.active(V), 'two calls');
+	press('/call\r');
+	await sees('Which call do you want to join?');
+	assert.match(screen(), /@ Sam +\(1\)[\s\S]*~ room +\(1\)/);
+	press('\r');
+	await until(() => opened.at(-1) === `https://discord.com/channels/@me/${DM}`, 'picked');
+	emit('CALL_DELETE', { channel_id: DM });
+	await until(() => !chat.calls.active(DM), 'one left');
+	const count = opened.length;
+	press('/join\r');
+	await until(() => opened.length > count && opened.at(-1).endsWith(`${G}/${V}`), 'joined the one left');
+	emit('VOICE_STATE_UPDATE', { guild_id: G, channel_id: null, user_id: '2' });
+	await until(() => !chat.calls.active(V), 'empty');
+});
+test('rings, answers in the browser and declines', async () => {
+	const ring = (channel_id = DM) => emit('CALL_CREATE', { channel_id, ringing: ['1'], voice_states: [{ user_id: '2' }] });
+	const stop = `/channels/${DM}/call/stop-ringing`;
+	let bells = 0;
+	const hear = (d) => (bells += String(d) === '\x07');
+	output.on('data', hear);
+	ring();
+	await sees('Answer   Decline   Sam is calling');
+	await sees('CALLING YOU');
+	const was = opened.length;
+	press('\x1b[20~');
+	await sees('Answer in the browser');
+	press('\x1b');
+	await until(() => !chat.overlay, 'closed');
+	assert.equal(opened.length, was);
+	await until(() => bells >= 1, 'bell');
+	click(13, 29);
+	await until(() => did('POST', stop) && !chat.ring, 'declined');
+	assert.equal(chat.news[0].text, 'called, you declined');
+	emit('CALL_UPDATE', { channel_id: DM, ringing: [] });
+	chat.show('direct');
+	await sees('in a call: 1');
+	emit('CALL_DELETE', { channel_id: DM });
+	await until(() => !screen().includes('in a call:'), 'over');
+	ring();
+	await sees('Sam is calling');
+	click(3, 29);
+	await until(() => opened.at(-1) === `https://discord.com/channels/@me/${DM}` && !chat.ring, 'answered');
+	emit('CALL_UPDATE', { channel_id: DM, ringing: [] });
+	emit('VOICE_STATE_UPDATE', { channel_id: DM, user_id: '1' });
+	await until(() => /in a call: 2[\s\S]*me \(you\)/.test(screen()), 'me in the call');
+	emit('CALL_DELETE', { channel_id: DM });
+	await until(() => !screen().includes('in a call:'), 'over again');
+	assert.equal(chat.news[0].text, 'called');
+	emit('CALL_CREATE', { channel_id: DM, ringing: ['2'], voice_states: [{ user_id: '1' }] });
+	await sees('in a call: 1');
+	assert.ok(!chat.ring);
+	emit('CALL_DELETE', { channel_id: DM });
+	await chat.openChannel(chat.tabs.direct.items.find((x) => x.id === DM));
+	const count = opened.length;
+	press('/call\r');
+	await until(() => opened.length > count && opened.at(-1).endsWith(`@me/${DM}`), 'call started');
+	for (const [columns, rows] of [[140, 30], [70, 20], [50, 12], [30, 8]]) {
+		Object.assign(output, { columns, rows });
+		if (columns === 140) ring(), await until(() => chat.ring, 'ring');
+		for (const l of chat.frame().lines) assert.ok(width(l.replace(/\x1b\[[\d;]*m/g, '')) <= columns);
+		assert.match(screen(), /Answer   Decline/);
+	}
+	emit('CALL_DELETE', { channel_id: DM });
+	await until(() => !chat.ring, 'stopped');
+	output.off('data', hear);
+	press('\x1b[19~');
+	await until(() => chat.sideTab === null, 'calls closed');
+	Object.assign(output, { columns: 100, rows: 30 });
+});
 test('right-click actions on messages: nothing is deleted without a yes', async () => {
 	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === T));
 	press('mine to delete\r');
@@ -437,16 +581,16 @@ test('right-click actions on messages: nothing is deleted without a yes', async 
 });
 test('people: remove, add and close a chat', async () => {
 	chat.show('direct');
-	await sees('@ Sam');
-	right(5, rowOf('@ zoe'));
+	await sees('\u25cb Sam');
+	right(5, rowOf('\u25cb zoe'));
 	await sees('Remove friend');
 	press(DOWN + '\r');
 	await sees('Remove zoe from your friends?');
 	assert.ok(!did('DELETE', '/users/@me/relationships/3'));
 	people.splice(people.findIndex((r) => r.id === '3'), 1);
 	press(DOWN + '\r');
-	await until(() => did('DELETE', '/users/@me/relationships/3') && !screen().includes('@ zoe'), 'removed');
-	right(5, rowOf('@ Sam'));
+	await until(() => did('DELETE', '/users/@me/relationships/3') && !screen().includes('\u25cb zoe'), 'removed');
+	right(5, rowOf('\u25cb Sam'));
 	await sees('Close chat (keeps the messages)');
 	press('\x1b');
 	await until(() => !chat.overlay, 'closed');
