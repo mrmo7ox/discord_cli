@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64 }
+          - { os: ubuntu-latest, name: linux-x64 }
+          - { os: macos-15, name: mac-arm64 }
+          - { os: macos-15-intel, name: mac-x64, node: 22 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node || 24 }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: ./dist/discord-cli help
+      - run: |
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then 7z a discord-cli-${{ matrix.name }}.zip discord-cli.exe; else tar czf discord-cli-${{ matrix.name }}.tar.gz discord-cli; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: discord-cli-${{ matrix.name }}
+          path: dist/discord-cli-*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" files/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes ""
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,1244 @@
+import { spawn } from 'node:child_process';
+import { openAsBlob } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
+import { emitKeypressEvents } from 'node:readline';
+import { PassThrough } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
+import * as api from './api.js';
+import { Gateway } from './gateway.js';
+import { fit, Pictures } from './picture.js';
+import { clean, content, graphemes, media, messageLines, nameOf, oneLine, paint, width, wrap } from './text.js';
+
+const { UserError } = api;
+const CATCH_UP = 30_000;
+const KEEP = 500;
+const CHATS = 20;
+const FRESH = 5 * 60_000;
+const WHEEL = 3;
+const PICTURE = { cols: 48, rows: 14 };
+const TABS = [['servers', 'Servers'], ['direct', 'Direct'], ['channels', 'Channels']];
+const SIDE = 34;
+const SIDE_FROM = 120;
+const SIDE_TABS = [['keys', 'Keys'], ['news', 'News']];
+const SIDE_BAR = SIDE_TABS.reduce((n, [, name]) => n + name.length + 2, 0);
+const NEWS = 100;
+const KEYS = [
+	['EVERYWHERE'],
+	['Mouse', 'click anything'],
+	['Wheel', 'scroll'],
+	['Shift+drag', 'select text'],
+	['Tab', 'next part'],
+	['F1 F2 F3', 'left tabs'],
+	['F4', 'keys, on or off'],
+	['F5', 'news, on or off'],
+	['Right-click', 'actions'],
+	['F6', 'actions'],
+	['Ctrl+C', 'quit'],
+	['LIST'],
+	['Up Down', 'choose'],
+	['Enter', 'open'],
+	['Left Right', 'change tab'],
+	['Letters', 'search'],
+	['Delete', 'leave or remove'],
+	['Esc', 'go back'],
+	['MESSAGES'],
+	['Up Down', 'choose'],
+	['PgUp PgDn', 'scroll'],
+	['r', 'reply'],
+	['o', 'open file or link'],
+	['v', 'big picture'],
+	['+', 'react'],
+	['e', 'edit yours'],
+	['d d', 'delete yours'],
+	['WRITING'],
+	['Enter', 'send'],
+	['Ctrl+N', 'new line'],
+	['@name', 'mention'],
+	['Esc', 'back to the list'],
+	['/file PATH', 'send a file'],
+	['/gif WORDS', 'send a GIF'],
+	['/join LINK', 'server invite'],
+	['/friend NAME', 'add a friend'],
+	['/voice', 'open voice room'],
+	['/help', 'this list'],
+	['/logout', 'delete the token'],
+	['/quit', 'quit'],
+	['//text', 'starts with one /'],
+	['SIGNS'],
+	['#  ~  =', 'text, voice, forum'],
+	['*', 'something new']
+];
+
+export function openUrl(address) {
+	const url = new URL(address);
+	if (!['http:', 'https:'].includes(url.protocol)) throw new UserError('Only web links can be opened.');
+	const [cmd, args] =
+		process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url.href]] : [process.platform === 'darwin' ? 'open' : 'xdg-open', [url.href]];
+	const p = spawn(cmd, args, { stdio: 'ignore', detached: true });
+	p.on('error', () => {});
+	p.unref();
+}
+
+export class Chat {
+	constructor({ token, input = process.stdin, output = process.stdout, open = openUrl, gateway = {}, pictures = {} }) {
+		Object.assign(this, { token, input, output, open });
+		this.gateway = new Gateway(token, (type, data) => this.event(type, data), gateway);
+		this.pictures = new Pictures(() => this.drawSoon(), { deep: (output.getColorDepth?.() ?? 24) >= 24, ...pictures });
+		this.me = { id: '' };
+		this.focus = 'list';
+		this.tab = 'servers';
+		this.tabs = Object.fromEntries(TABS.map(([id, title]) => [id, { title, items: [], filter: '', index: 0 }]));
+		this.gifs = null;
+		this.rooms = new Map();
+		this.chats = new Map();
+		this.drafts = new Map();
+		this.channel = null;
+		this.messages = [];
+		this.picked = '';
+		this.scroll = 0;
+		this.text = [];
+		this.cursor = 0;
+		this.mode = null;
+		this.overlay = null;
+		this.people = new Map();
+		this.newest = new Map();
+		this.note = null;
+		this.unread = new Map();
+		this.names = new Map();
+		this.typing = new Map();
+		this.live = 'connecting';
+		this.shown = [];
+		this.cache = new WeakMap();
+		this.awake = true;
+		this.side = undefined;
+		this.sideTop = 0;
+		this.news = [];
+		this.newsAt = 0;
+		this.newsSeen = true;
+		this.sending = 0;
+		this.queue = Promise.resolve();
+	}
+
+	async run() {
+		const { input, output } = this;
+		const restore = () => output.write('\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l');
+		const keys = new PassThrough();
+		const decoder = new StringDecoder('utf8');
+		let rest = '';
+		const read = (data) => {
+			const text = (rest + decoder.write(data))
+				.replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (_, b, x, y, end) => {
+					if (end === 'M') this.safely(() => this.mouse(Number(b), Number(x) - 1, Number(y) - 1));
+					return '';
+				})
+				.replace(/\x1b\[[IO]/g, (code) => {
+					this.awake = code.endsWith('I');
+					if (this.awake) this.drawSoon();
+					return '';
+				});
+			rest = /\x1b\[<[\d;]*$/.exec(text)?.[0] ?? '';
+			const now = rest ? text.slice(0, -rest.length) : text;
+			if (now) keys.write(now);
+		};
+		const key = (text, k) => this.safely(() => this.key(text, k ?? {}));
+		const resize = () => ((this.shown = []), this.drawSoon());
+		const finished = new Promise((done) => (this.quit = done));
+		process.once('exit', restore);
+		emitKeypressEvents(keys);
+		keys.on('keypress', key);
+		input.setRawMode?.(true);
+		input.on('data', read);
+		input.resume();
+		output.on('resize', resize);
+		output.write('\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[?1004h');
+		const timer = setInterval(() => this.catchUp(), CATCH_UP);
+		try {
+			this.gateway.connect();
+			this.safely(() => this.home());
+			const result = await finished;
+			if (result instanceof Error) throw result;
+			return result;
+		} finally {
+			this.ended = true;
+			clearInterval(timer);
+			clearTimeout(this.soon);
+			clearTimeout(this.nextFrame);
+			this.gateway.stop();
+			input.off('data', read);
+			output.off('resize', resize);
+			input.setRawMode?.(false);
+			input.pause();
+			restore();
+			process.off('exit', restore);
+		}
+	}
+
+	async safely(work) {
+		try {
+			await work();
+		} catch (e) {
+			this.say(e.name === 'UserError' ? e.message : `Something went wrong: ${oneLine(e.message)}`, 'bad');
+		}
+		this.drawSoon();
+	}
+
+	say(text, style = 'dim') {
+		this.note = text ? { text, style } : null;
+		this.drawSoon();
+	}
+
+	get level() {
+		return this.gifs ?? this.tabs[this.tab];
+	}
+	get rows() {
+		const { items, filter } = this.level;
+		return filter ? items.filter((x) => x.kind !== 'heading' && x.label.toLowerCase().includes(filter.toLowerCase())) : items;
+	}
+	fill(tab, items, title) {
+		const t = this.tabs[tab];
+		const chosen = title === undefined && t.items[t.index]?.id;
+		const same = chosen ? items.findIndex((x) => x.id === chosen) : -1;
+		Object.assign(t, { items, index: Math.max(0, same >= 0 ? same : items.findIndex((x) => x.kind !== 'heading')) });
+		if (title !== undefined) Object.assign(t, { title, filter: '' });
+	}
+	show(tab) {
+		this.gifs = null;
+		this.tab = tab;
+		this.focus = 'list';
+	}
+
+	async home() {
+		this.say('Loading...');
+		const part = (work, done) => work.then((x) => (done(x), this.drawSoon()));
+		this.ready = part(api.me(this.token), (me) => (this.me = me));
+		try {
+			await Promise.all([
+				this.ready,
+				part(api.guilds(this.token), (list) => this.fill('servers', list.map((g) => ({ kind: 'guild', id: g.id, label: oneLine(g.name), owner: g.owner })))),
+				this.loadDirect()
+			]);
+			this.loaded = true;
+			this.loadMentions().catch(() => {});
+		} catch (e) {
+			if (e.status === 401) return this.quit(e);
+			throw e;
+		}
+		this.say('Click a server or a friend. Write /help to see every key.');
+	}
+
+	async loadMentions() {
+		for (const m of await api.mentions(this.token)) this.report(this.newsOf(m), true);
+		this.drawSoon();
+	}
+
+	async loadDirect() {
+		const run = (this.directRun = (this.directRun ?? 0) + 1);
+		const [chats, people] = await Promise.all([api.directs(this.token), api.people(this.token).catch(() => [])]);
+		if (run !== this.directRun) return;
+		this.people = new Map(people.map((r) => [r.user?.id ?? r.id, r.type]));
+		const friends = people.filter((r) => r.type === 1).map((r) => r.user);
+		const newest = (c) => BigInt(c.last_message_id ?? 0);
+		chats.sort((a, b) => (newest(a) < newest(b) ? 1 : -1));
+		const known = new Set(chats.filter((c) => c.type === 1).map((c) => c.recipients?.[0]?.id));
+		const others = friends.filter((u) => !known.has(u.id)).map((u) => ({ kind: 'friend', id: u.id, label: nameOf(u), mark: '@', users: [u] }));
+		others.sort((a, b) => a.label.localeCompare(b.label));
+		this.fill('direct', [...chats.map((c) => this.direct(c)), ...(others.length ? [{ kind: 'heading', label: 'FRIENDS' }, ...others] : [])]);
+		this.drawSoon();
+	}
+
+	direct(c) {
+		const label = oneLine(c.name || (c.recipients ?? []).map(nameOf).join(', ') || 'Empty group');
+		return { kind: 'channel', id: c.id, label, mark: '@', users: c.recipients ?? [], group: c.type === 3 };
+	}
+
+	async enter(item) {
+		if (!item || item.kind === 'heading') return;
+		if (item.kind === 'friend') {
+			const c = this.direct(await api.openDirect(this.token, item.id));
+			this.loadDirect().catch(() => {});
+			return this.openChannel(c);
+		}
+		if (item.kind === 'guild') return this.openServer(item);
+		if (item.kind === 'gif') {
+			if (this.channel?.id !== item.channel) throw new UserError('You changed the chat. Search for the GIF again.');
+			this.gifs = null;
+			this.focus = 'write';
+			return this.add(await api.sendMessage(this.token, item.channel, { content: item.url }));
+		}
+		if (item.kind === 'forum') {
+			this.open(`https://discord.com/channels/${item.guild}/${item.id}`);
+			return this.say('Forums open in the browser.');
+		}
+		return this.openChannel(item);
+	}
+
+	async openServer({ id, label }) {
+		const known = this.rooms.get(id);
+		this.server = id;
+		this.fill('channels', known?.items ?? [], label);
+		this.show('channels');
+		this.gateway.subscribe(id);
+		if (known && Date.now() - known.at < FRESH) return this.say('');
+		this.say('Loading channels...');
+		await this.ready;
+		const list = await api.allChannels(this.token, id, this.me.id);
+		for (const c of list) this.names.set(c.id, c.name);
+		const items = this.channelRows(list, id);
+		this.rooms.set(id, { at: Date.now(), items });
+		if (this.server !== id) return;
+		this.fill('channels', items);
+		this.say(items.length ? '' : 'No channels you can see in this server.');
+	}
+
+	channelRows(list, guild) {
+		const kinds = { 0: '#', 5: '#', 2: '~', 13: '~', 15: '=', 16: '=' };
+		const order = (a, b) => (a.type === 2 || a.type === 13) - (b.type === 2 || b.type === 13) || a.position - b.position;
+		const inside = (parent) =>
+			list
+				.filter((c) => kinds[c.type] && (c.parent_id ?? null) === parent)
+				.sort(order)
+				.map((c) => ({ kind: kinds[c.type] === '=' ? 'forum' : 'channel', id: c.id, label: oneLine(c.name), mark: kinds[c.type], guild, voice: kinds[c.type] === '~' }));
+		const groups = list.filter((c) => c.type === 4).sort((a, b) => a.position - b.position);
+		const known = new Set(groups.map((c) => c.id));
+		for (const c of list) if (c.parent_id && !known.has(c.parent_id)) c.parent_id = null;
+		return [...inside(null), ...groups.flatMap((c) => (inside(c.id).length ? [{ kind: 'heading', label: oneLine(c.name).toUpperCase() }, ...inside(c.id)] : []))];
+	}
+
+	chatOf(id, guild) {
+		const known = this.tabs.direct.items.find((x) => x.kind === 'channel' && x.id === id) ?? [...this.rooms.values()].flatMap((r) => r.items).find((x) => x.id === id);
+		if (known) return known;
+		const server = this.tabs.servers.items.find((x) => x.id === guild)?.label;
+		return { kind: 'channel', id, guild, mark: guild ? '#' : '@', label: oneLine(this.names.get(id) ?? server ?? 'chat') };
+	}
+	newsOf(m) {
+		const item = this.chatOf(m.channel_id, m.guild_id);
+		const text = oneLine(content(m, this.names)) || 'sent a file';
+		return { id: m.id, at: api.timeOf(m.id), who: nameOf(m.author), text: m.guild_id ? `in ${item.label}: ${text}` : text, item };
+	}
+	report(n, quiet = false) {
+		if (n.id && this.news.some((x) => x.id === n.id)) return;
+		const chosen = this.news[this.newsAt];
+		this.news.push({ at: Date.now(), who: '', ...n });
+		this.news.sort((a, b) => b.at - a.at);
+		this.news.length = Math.min(this.news.length, NEWS);
+		if (this.focus === 'side') this.newsAt = Math.max(0, this.news.indexOf(chosen));
+		if (quiet) return;
+		this.newsSeen = false;
+		this.output.write('\x07');
+		this.say(`${n.who ? `${n.who}: ` : ''}${n.text}`, 'unread');
+	}
+
+	notice(type, d) {
+		const me = this.me.id;
+		if (type === 'RELATIONSHIP_ADD') this.people.set(d.user?.id ?? d.id, d.type);
+		if (type === 'MESSAGE_CREATE') {
+			const reading = d.channel_id === this.channel?.id && this.awake;
+			if (d.author.id !== me && !reading && (!d.guild_id || d.mentions?.some((u) => u.id === me))) this.report(this.newsOf(d));
+		} else if (type === 'MESSAGE_REACTION_ADD' && d.user_id !== me) {
+			const mine = d.message_author_id === me || this.messages.find((m) => m.id === d.message_id)?.author.id === me;
+			if (!mine || (d.channel_id === this.channel?.id && this.awake)) return;
+			const user = d.member?.user ?? this.tabs.direct.items.flatMap((x) => x.users ?? []).find((u) => u.id === d.user_id);
+			this.report({ who: nameOf(user), text: `reacted ${oneLine(d.emoji.name)} to your message`, item: this.chatOf(d.channel_id, d.guild_id) });
+		} else if (type === 'RELATIONSHIP_ADD' && (d.type === 1 || d.type === 3)) {
+			this.report({ who: nameOf(d.user), text: d.type === 3 ? 'sent you a friend request' : 'is now your friend', request: d.type === 3 ? d.user : null });
+			this.loadDirect().catch(() => {});
+		} else if (type === 'RELATIONSHIP_REMOVE') {
+			this.people.delete(d.id);
+			this.loadDirect().catch(() => {});
+		} else if (type === 'CALL_CREATE') {
+			const item = this.chatOf(d.channel_id);
+			this.report({ who: item.label, text: 'is calling. Open it to answer in the browser.', url: `https://discord.com/channels/@me/${d.channel_id}` });
+		} else if (type === 'GUILD_DELETE' && !d.unavailable) {
+			const server = this.tabs.servers.items.find((x) => x.id === d.id);
+			if (!server) return;
+			if (this.leaving !== d.id) this.report({ who: server.label, text: 'you are no longer in this server' });
+			this.dropServer(d.id);
+		} else if (type === 'GUILD_CREATE' && this.loaded) {
+			const label = oneLine(d.name ?? d.properties?.name);
+			if (!label || this.tabs.servers.items.some((x) => x.id === d.id)) return;
+			this.fill('servers', [{ kind: 'guild', id: d.id, label, owner: d.owner_id === me }, ...this.tabs.servers.items]);
+			this.report({ who: label, text: 'you joined this server' });
+		}
+	}
+
+	async openNews(n) {
+		if (!n) return;
+		if (n.request) return this.openMenu(nameOf(n.request), this.personActions(n.request));
+		if (n.url) {
+			this.open(n.url);
+			return this.say('Opened in the browser.');
+		}
+		if (!n.item) return;
+		if (!this.wide) this.side = null;
+		return this.choose(n.item);
+	}
+
+	openMenu(title, items) {
+		if (!items.length) return this.say('Nothing to do here.');
+		this.overlay = { menu: { title, items, index: 0 } };
+		this.say('Up/Down and Enter, or click. Esc closes.');
+	}
+	sureOf(question, yes, work) {
+		this.openMenu(question, [{ label: 'No, go back', run: () => {} }, { label: yes, danger: true, run: work }]);
+	}
+	async runAction(item) {
+		this.overlay = null;
+		this.say('');
+		await item?.run();
+	}
+	async menuKey(k) {
+		const { menu } = this.overlay;
+		if (k.name === 'up' || k.name === 'down') menu.index = (menu.index + (k.name === 'up' ? menu.items.length - 1 : 1)) % menu.items.length;
+		else if (k.name === 'return') return this.runAction(menu.items[menu.index]);
+		else if (k.name === 'escape' || k.name === 'f6') this.closeOverlay();
+	}
+
+	copy(text, what) {
+		this.output.write(`\x1b]52;c;${Buffer.from(clean(text)).toString('base64')}\x07`);
+		this.say(`${what} copied.`);
+	}
+
+	dropServer(id) {
+		this.fill('servers', this.tabs.servers.items.filter((x) => x.id !== id));
+		this.rooms.delete(id);
+		for (const [channel, guild] of this.unread) if (guild === id) this.unread.delete(channel);
+		if (this.gateway.guild === id) this.gateway.guild = '';
+		if (this.server === id) {
+			this.server = '';
+			this.fill('channels', [], 'Channels');
+			if (this.tab === 'channels') this.show('servers');
+		}
+		if (this.channel?.guild === id) this.leaveChat();
+	}
+	leaveChat() {
+		if (this.channel) this.chats.delete(this.channel.id);
+		Object.assign(this, { channel: null, messages: [], picked: '', scroll: 0, mode: null, focus: 'list' });
+		this.setText('');
+	}
+
+	async readAll(ids) {
+		const list = ids.filter((id) => this.newest.has(id)).map((id) => [id, this.newest.get(id)]);
+		if (list.length) await api.markAllRead(this.token, list.slice(0, 100));
+		for (const id of ids) {
+			this.unread.delete(id);
+			this.newest.delete(id);
+		}
+		this.say('Marked as read.');
+	}
+
+	async setPerson(work, id, type, done) {
+		await work(this.token, id);
+		if (type) this.people.set(id, type);
+		else this.people.delete(id);
+		this.news = this.news.filter((n) => n.request?.id !== id);
+		this.newsAt = 0;
+		await this.loadDirect().catch(() => {});
+		this.say(done);
+	}
+	personActions(u) {
+		if (!u || u.id === this.me.id) return [];
+		const name = nameOf(u);
+		const type = this.people.get(u.id);
+		const act = (label, work, to, done) => ({ label, run: () => this.setPerson(work, u.id, to, done) });
+		const ask = (label, question, yes, work, to, done) => ({ label, danger: true, run: () => this.sureOf(question, yes, () => this.setPerson(work, u.id, to, done)) });
+		const remove = ask('Remove friend', `Remove ${name} from your friends?`, 'Yes, remove', api.forget, 0, `${name} is no longer your friend.`);
+		const block = ask('Block', `Block ${name}?`, 'Yes, block', api.block, 2, `${name} is blocked.`);
+		if (type === 1) return [remove, block];
+		if (type === 2) return [act('Unblock', api.forget, 0, `${name} is unblocked.`)];
+		if (type === 3) return [act('Accept friend request', api.befriend, 1, `${name} is now your friend.`), act('Refuse friend request', api.forget, 0, 'Request refused.'), block];
+		if (type === 4) return [act('Cancel friend request', api.forget, 0, 'Request cancelled.'), block];
+		return [act('Add friend', api.befriend, 4, `Friend request sent to ${name}.`), block];
+	}
+
+	leaveAction(x) {
+		if (x.kind === 'guild')
+			return x.owner
+				? null
+				: {
+						label: 'Leave server',
+						danger: true,
+						run: () =>
+							this.sureOf(`Leave ${x.label}? You need a new invite to come back.`, 'Yes, leave', async () => {
+								this.leaving = x.id;
+								try {
+									await api.leaveServer(this.token, x.id);
+								} finally {
+									this.leaving = '';
+								}
+								this.dropServer(x.id);
+								this.say(`You left ${x.label}.`);
+							})
+					};
+		if (x.kind !== 'channel' || x.guild) return null;
+		const close = async () => {
+			await api.closeChat(this.token, x.id);
+			if (this.channel?.id === x.id) this.leaveChat();
+			this.unread.delete(x.id);
+			await this.loadDirect();
+			this.say(x.group ? `You left ${x.label}.` : 'Chat closed. Its messages are kept.');
+		};
+		return x.group
+			? { label: 'Leave group', danger: true, run: () => this.sureOf(`Leave the group ${x.label}?`, 'Yes, leave', close) }
+			: { label: 'Close chat (keeps the messages)', run: close };
+	}
+
+	listActions(x) {
+		if (!x || x.kind === 'heading') return [];
+		const open = { label: x.kind === 'gif' ? 'Send this GIF' : 'Open', run: () => this.choose(x) };
+		if (x.kind === 'gif') return [open, { label: 'Look at it in the browser', run: () => this.openMedia(x) }];
+		const leave = this.leaveAction(x);
+		const last = leave ? [leave] : [];
+		if (x.kind === 'guild')
+			return [
+				open,
+				{ label: 'Mark as read', run: () => this.readAll([...this.unread].filter(([, g]) => g === x.id).map(([id]) => id)) },
+				{ label: 'Open in the browser', run: () => this.open(`https://discord.com/channels/${x.id}`) },
+				...last
+			];
+		if (x.kind === 'friend') return [open, ...this.personActions(x.users[0])];
+		const link = `https://discord.com/channels/${x.guild ?? '@me'}/${x.id}`;
+		return [
+			open,
+			...(x.kind === 'channel' ? [{ label: 'Mark as read', run: () => this.readAll([x.id]) }] : []),
+			{ label: x.voice ? 'Join the voice room in the browser' : 'Open in the browser', run: () => this.open(link) },
+			{ label: 'Copy link', run: () => this.copy(link, 'Link') },
+			...(x.guild ? [{ label: 'Make an invite (7 days) and copy it', run: async () => this.copy(await api.invite(this.token, x.id), 'Invite') }] : []),
+			...last,
+			...(!x.guild && !x.group ? this.personActions(x.users?.[0]) : [])
+		];
+	}
+
+	async removeMessage(m) {
+		const { id } = this.channel;
+		await api.deleteMessage(this.token, id, m.id);
+		if (this.channel?.id !== id) return;
+		const i = this.messages.findIndex((x) => x.id === m.id);
+		if (i >= 0) this.messages.splice(i, 1);
+		if (this.picked === m.id) this.picked = this.messages[Math.min(i, this.messages.length - 1)]?.id ?? '';
+		this.say('Deleted.');
+	}
+	begin(kind, m) {
+		this.mode = { kind, id: m.id, label: { reply: `Reply to ${nameOf(m.author)}`, react: 'React with an emoji', edit: 'Edit' }[kind] };
+		this.focus = 'write';
+		this.picked = '';
+		this.setText(kind === 'edit' ? m.content : '');
+	}
+	messageActions(m) {
+		const { id, guild } = this.channel;
+		const mine = m.author.id === this.me.id;
+		const things = media(m).filter((x) => x.url);
+		const del = (label) => ({ label, danger: true, run: () => this.sureOf('Delete this message for everyone?', 'Yes, delete', () => this.removeMessage(m)) });
+		const person = mine
+			? []
+			: [{ label: `Write to ${nameOf(m.author)}`, run: () => this.choose({ kind: 'friend', id: m.author.id }) }, ...this.personActions(m.author).map((a) => ({ ...a, label: `${a.label}: ${nameOf(m.author)}` }))];
+		return [
+			{ label: 'Reply', run: () => this.begin('reply', m) },
+			{ label: 'React', run: () => this.begin('react', m) },
+			...(mine ? [{ label: 'Edit', run: () => this.begin('edit', m) }, del('Delete')] : []),
+			...(things.length ? [{ label: 'Open the file or link', run: () => this.openMedia(things[0]) }] : []),
+			...(m.content ? [{ label: 'Copy text', run: () => this.copy(content(m, this.names), 'Text') }] : []),
+			{ label: 'Copy link', run: () => this.copy(`https://discord.com/channels/${guild ?? '@me'}/${id}/${m.id}`, 'Link') },
+			{
+				label: m.pinned ? 'Unpin' : 'Pin',
+				run: async () => {
+					await api.pin(this.token, id, m.id, !m.pinned);
+					m.pinned = !m.pinned;
+					this.say(m.pinned ? 'Pinned.' : 'Unpinned.');
+				}
+			},
+			...(!mine && guild ? [del('Delete (moderators only)')] : []),
+			...person
+		];
+	}
+	actions() {
+		if (this.focus === 'side' && this.sideTab === 'news') {
+			const n = this.news[this.newsAt];
+			if (!n) return this.say('Nothing to do here.');
+			return this.openMenu(
+				n.who || 'News',
+				n.request ? this.personActions(n.request) : [{ label: 'Open', run: () => this.openNews(n) }, { label: 'Remove from News', run: () => void (this.news = this.news.filter((x) => x !== n)) }]
+			);
+		}
+		const m = this.focus === 'messages' && this.messages.find((x) => x.id === this.picked);
+		if (m) return this.openMenu(`${nameOf(m.author)}: ${oneLine(content(m, this.names)).slice(0, 60)}`, this.messageActions(m));
+		const x = this.focus === 'list' || !this.channel ? this.rows[this.level.index] : this.channel;
+		this.openMenu(x?.label ?? '', this.listActions(x));
+	}
+
+	async openChannel(c) {
+		if (this.channel) {
+			this.drafts.set(this.channel.id, this.mode ? '' : this.text.join(''));
+			this.chats.delete(this.channel.id);
+			this.chats.set(this.channel.id, this.messages.slice(-50));
+			if (this.chats.size > CHATS) this.chats.delete(this.chats.keys().next().value);
+		}
+		const known = this.chats.get(c.id);
+		this.setText(this.drafts.get(c.id) ?? '');
+		Object.assign(this, { channel: { users: [], ...c }, messages: known ?? [], picked: '', scroll: 0, mode: null, overlay: null, all: false, focus: 'write' });
+		const mine = this.channel;
+		this.typing.clear();
+		this.unread.delete(c.id);
+		this.say(known ? '' : 'Loading messages...');
+		const list = await api.messages(this.token, c.id);
+		if (this.channel !== mine) return;
+		const newest = BigInt(list[0]?.id ?? 0);
+		this.messages = this.messages.filter((m) => BigInt(m.id) > newest);
+		for (const m of list) this.put(m);
+		this.all = list.length < 50;
+		this.seen();
+		this.say(c.voice ? 'Voice room: this is its text chat. /voice opens it in the browser.' : '');
+	}
+
+	put(m) {
+		const i = this.messages.findIndex((x) => x.id === m.id);
+		if (i >= 0) this.messages[i] = { ...this.messages[i], ...m };
+		else {
+			this.messages.push(m);
+			this.messages.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+		}
+		return i < 0;
+	}
+
+	add(m) {
+		if (!m || m.channel_id !== this.channel?.id) return;
+		const fresh = this.put(m);
+		if (fresh && this.scroll) this.scroll += this.linesOf(this.messages.indexOf(m)).length;
+		if (this.messages.length > KEEP && !this.scroll && !this.picked) {
+			this.messages.splice(0, this.messages.length - KEEP);
+			this.all = false;
+		}
+		this.typing.delete(m.author.id);
+		if (fresh) this.seen();
+		this.drawSoon();
+	}
+
+	seen() {
+		const last = this.messages.at(-1);
+		this.unread.delete(this.channel.id);
+		this.newest.delete(this.channel.id);
+		if (last && last.author.id !== this.me.id) api.markRead(this.token, this.channel.id, last.id).catch(() => {});
+	}
+
+	async older() {
+		if (this.all || this.loading || !this.messages.length) return;
+		this.loading = true;
+		const { id } = this.channel;
+		try {
+			const list = await api.messages(this.token, id, { before: this.messages[0].id });
+			if (this.channel?.id !== id) return;
+			for (const m of list) this.put(m);
+			this.all = list.length < 50;
+		} finally {
+			this.loading = false;
+		}
+	}
+
+	async catchUp() {
+		const id = this.channel?.id;
+		const last = this.messages.at(-1);
+		if (!id || !last) return;
+		const list = await api.messages(this.token, id, { after: last.id }).catch(() => []);
+		for (const m of list) if (this.channel?.id === id && !this.ended) this.add({ channel_id: id, ...m });
+	}
+
+	event(type, d) {
+		if (this.ended) return;
+		if (type === 'STATUS') {
+			this.live = d;
+			if (d === 'refused') this.quit(new UserError('Discord refused the token. Log in again.', { status: 401 }));
+			if (d === 'live') this.catchUp();
+			return this.drawSoon();
+		}
+		this.notice(type, d);
+		if (type === 'MESSAGE_CREATE') {
+			if (d.channel_id === this.channel?.id) return this.add(d);
+			if (d.author.id === this.me.id) return;
+			this.unread.set(d.channel_id, d.guild_id ?? '');
+			this.newest.set(d.channel_id, d.id);
+			if (!d.guild_id) this.raise(d.channel_id);
+		} else if (d?.channel_id === this.channel?.id) {
+			const m = this.messages.find((x) => x.id === (d.id ?? d.message_id));
+			if (type === 'MESSAGE_UPDATE' && m) this.put(d);
+			else if (type === 'MESSAGE_DELETE') this.messages = this.messages.filter((x) => x.id !== d.id);
+			else if (type === 'MESSAGE_REACTION_ADD' && m) this.count(m, d.emoji, 1);
+			else if (type === 'MESSAGE_REACTION_REMOVE' && m) this.count(m, d.emoji, -1);
+			else if (type === 'TYPING_START' && d.user_id !== this.me.id) {
+				const user = d.member?.user ?? this.channel.users.find((u) => u.id === d.user_id);
+				if (user) this.typing.set(d.user_id, { name: nameOf(user), until: Date.now() + 9000 });
+			} else return;
+		} else return;
+		this.drawSoon();
+	}
+
+	raise(id) {
+		const t = this.tabs.direct;
+		const chosen = t.items[t.index];
+		const i = t.items.findIndex((x) => x.id === id);
+		if (i < 0) return void this.loadDirect().catch(() => {});
+		t.items.unshift(...t.items.splice(i, 1));
+		t.index = Math.max(0, t.items.indexOf(chosen));
+	}
+
+	count(m, emoji, by) {
+		this.cache.delete(m);
+		const same = (x) => (x.emoji.id ?? x.emoji.name) === (emoji.id ?? emoji.name);
+		m.reactions ??= [];
+		const r = m.reactions.find(same);
+		if (r) r.count += by;
+		else if (by > 0) m.reactions.push({ emoji, count: 1 });
+		m.reactions = m.reactions.filter((x) => x.count > 0);
+	}
+
+	setText(text) {
+		this.text = graphemes(text);
+		this.cursor = this.text.length;
+	}
+
+	mentions(text) {
+		const people = new Map([...this.channel.users, ...this.messages.map((m) => m.author)].map((u) => [u.username?.toLowerCase(), u.id]));
+		return text.replace(/(?<![\w<])@([\w.]{2,32})/g, (all, name) => (people.has(name.toLowerCase()) ? `<@${people.get(name.toLowerCase())}>` : all));
+	}
+
+	async submit() {
+		const text = this.text.join('').trim();
+		if (!text) return;
+		const command = /^\/(\w+)(?:\s+([\s\S]*))?$/.exec(text);
+		if (command && !this.mode) {
+			this.setText('');
+			return this.command(command[1].toLowerCase(), (command[2] ?? '').trim(), text);
+		}
+		if (!this.channel) throw new UserError('Open a chat first.');
+		const { id } = this.channel;
+		const mode = this.mode;
+		const body = this.mentions(text.startsWith('//') ? text.slice(1) : text);
+		if (body.length > 2000 && mode?.kind !== 'react') throw new UserError(`Discord allows 2000 characters, this has ${body.length}.`);
+		this.setText('');
+		this.mode = null;
+		this.sending++;
+		const send = async () => {
+			if (mode?.kind === 'edit') {
+				const m = await api.editMessage(this.token, id, mode.id, body);
+				if (this.channel?.id === id) this.put(m);
+			} else if (mode?.kind === 'react') await api.react(this.token, id, mode.id, text);
+			else {
+				this.add(await api.sendMessage(this.token, id, { content: body, reply: mode?.id }));
+				if (this.channel?.id === id) this.scroll = 0;
+			}
+		};
+		const mine = this.queue.then(send);
+		this.queue = mine.catch(() => {});
+		try {
+			await mine;
+			this.say('');
+		} catch (e) {
+			if (!this.text.length && this.channel?.id === id) {
+				this.setText(text);
+				this.mode = mode;
+			}
+			throw e;
+		} finally {
+			this.sending--;
+		}
+	}
+
+	async command(name, rest, all) {
+		if (name === 'quit' || name === 'logout') return this.quit(name);
+		if (name === 'help') return this.openSide('keys');
+		if (name === 'join') {
+			const code = /^(?:https?:\/\/)?(?:discord\.gg\/|discord(?:app)?\.com\/invite\/)?([\w-]+)\/?$/.exec(rest)?.[1];
+			if (!code) throw new UserError('Write it like /join discord.gg/abc');
+			this.open(`https://discord.gg/${code}`);
+			return this.say('The invite is open in the browser. Accept it there and the server shows up here.');
+		}
+		if (name === 'friend') {
+			const who = rest.replace(/^@/, '');
+			if (!/^[\w.]{2,32}$/.test(who)) throw new UserError('Write it like /friend username');
+			await api.befriendName(this.token, who.toLowerCase());
+			this.loadDirect().catch(() => {});
+			return this.say(`Friend request sent to ${who}.`);
+		}
+		if (!['voice', 'file', 'gif'].includes(name)) {
+			this.setText(all);
+			throw new UserError(`/${name} is not a command here. /help shows them. Use // to send a message that starts with /.`);
+		}
+		if (!this.channel) throw new UserError('Open a chat first.');
+		const { id, guild } = this.channel;
+		if (name === 'voice') {
+			this.open(`https://discord.com/channels/${guild ?? '@me'}/${id}`);
+			return this.say('Open in the browser. Join the room there to talk.');
+		}
+		if (!rest) throw new UserError(name === 'file' ? 'Write it like /file C:\\Videos\\clip.mp4' : 'Write it like /gif happy cat');
+		if (name === 'gif') {
+			const list = (await api.searchGifs(this.token, rest)).filter((g) => g.url).slice(0, 25);
+			if (!list.length) throw new UserError('No GIF found.');
+			if (this.channel?.id !== id) return;
+			const items = list.map((g) => ({ kind: 'gif', label: oneLine(g.title) || oneLine(g.url.split('/').pop()), url: g.url, channel: id }));
+			this.gifs = { title: `GIF: ${oneLine(rest)}`, items, filter: '', index: 0 };
+			this.focus = 'list';
+			return this.say('Click or Enter sends the GIF, Ctrl+O looks at it in the browser first, Esc goes back.');
+		}
+		const path = rest.replace(/^(["'])(.*)\1$/, '$2').replace(/^~(?=[\\/])/, homedir());
+		const info = await stat(path).catch(() => null);
+		if (!info?.isFile()) {
+			this.setText(all);
+			throw new UserError(`File not found: ${oneLine(path)}`);
+		}
+		this.say(`Sending ${basename(path)} (${(info.size / 1e6).toFixed(1)} MB)...`);
+		this.add(await api.sendMessage(this.token, id, { file: { name: basename(path), blob: await openAsBlob(path) } }));
+		this.say('Sent.');
+	}
+
+	async key(text, k) {
+		if (k.name === 'paste-start' || k.name === 'paste-end') {
+			this.pasting = k.name === 'paste-start';
+			if (this.pasting) [this.focus, this.overlay] = ['write', null];
+			return;
+		}
+		if (this.pasting) return this.type(k.name === 'return' || k.name === 'enter' ? '\n' : text);
+		if (k.ctrl && k.name === 'c') return this.quit();
+		if (this.overlay?.menu) return this.menuKey(k);
+		if (this.overlay) return this.closeOverlay();
+		if (k.name === 'f6') return this.actions();
+		const f = ['f1', 'f2', 'f3'].indexOf(k.name);
+		if (f >= 0) return this.show(TABS[f][0]);
+		if (k.name === 'f4' || k.name === 'f5') return this.toggleSide(k.name === 'f4' ? 'keys' : 'news');
+		if (k.name !== 'd' && k.name !== 'delete') this.sure = '';
+		if (k.name === 'tab') {
+			const order = ['list', ...(this.channel ? ['messages'] : []), 'write', ...(this.sideTab === 'news' ? ['side'] : [])];
+			this.focus = order[(Math.max(0, order.indexOf(this.focus)) + (k.shift ? order.length - 1 : 1)) % order.length];
+			if (this.focus !== 'messages') this.picked = '';
+			else this.picked = this.messages.at(-1)?.id ?? '';
+			return;
+		}
+		if (this.focus === 'side') return this.sideKey(k);
+		if (k.name === 'pageup' || k.name === 'pagedown') {
+			if (!this.channel) return;
+			const page = Math.max(1, this.height - 2);
+			this.picked = '';
+			if (k.name === 'pageup' && this.scroll + this.height >= this.total) await this.older();
+			this.scroll = Math.max(0, Math.min(this.scroll + (k.name === 'pageup' ? page : -page), this.lines().length - this.height));
+			return;
+		}
+		if (this.focus === 'list') return this.listKey(text, k);
+		if (this.focus === 'messages') return this.messageKey(text, k);
+		return this.writeKey(text, k);
+	}
+
+	openSide(tab) {
+		this.side = tab;
+		this.sideTop = 0;
+		this.newsAt = 0;
+		this.focus = tab === 'news' || !this.wide ? 'side' : this.focus;
+	}
+	closeSide() {
+		this.side = null;
+		if (this.focus === 'side') this.focus = this.channel ? 'write' : 'list';
+	}
+	toggleSide(tab) {
+		if (this.sideTab === tab) this.closeSide();
+		else this.openSide(tab);
+	}
+	sideKey(k) {
+		const by = { up: -1, down: 1, pageup: -10, pagedown: 10 }[k.name];
+		if (k.name === 'escape') {
+			if (!this.wide) return this.closeSide();
+			this.focus = 'list';
+		} else if (this.sideTab === 'keys') this.sideTop += by ?? 0;
+		else if (by) this.newsAt = Math.max(0, Math.min(this.news.length - 1, this.newsAt + by));
+		else if (k.name === 'return') return this.openNews(this.news[this.newsAt]);
+	}
+
+	async listKey(text, k) {
+		const { level, rows } = this;
+		if ((k.name === 'left' || k.name === 'right') && !this.gifs) {
+			const i = TABS.findIndex(([id]) => id === this.tab) + (k.name === 'left' ? 2 : 1);
+			this.show(TABS[i % 3][0]);
+		} else if (k.name === 'up' || k.name === 'down') {
+			const by = k.name === 'up' ? -1 : 1;
+			let i = level.index + by;
+			while (rows[i]?.kind === 'heading') i += by;
+			if (rows[i]) level.index = i;
+		} else if (k.name === 'return') {
+			await this.choose(rows[level.index]);
+		} else if (k.name === 'escape' || (k.name === 'backspace' && !level.filter)) {
+			if (level.filter) level.filter = '';
+			else if (this.gifs) this.gifs = null;
+			else if (this.tab === 'channels') this.show('servers');
+		} else if (k.name === 'delete') {
+			const x = rows[level.index];
+			const remove = x?.kind === 'friend' ? this.personActions(x.users[0])[0] : x && this.leaveAction(x);
+			if (remove) return remove.run();
+			this.say(x?.owner ? 'You own this server. Give it to someone else or delete it in the official app first.' : 'Nothing to remove here.');
+		} else if (k.ctrl && k.name === 'o' && rows[level.index]?.kind === 'gif') this.open(rows[level.index].url);
+		else {
+			if (k.name === 'backspace') level.filter = graphemes(level.filter).slice(0, -1).join('');
+			else if (text && !k.ctrl && !k.meta && clean(text)) level.filter += clean(text);
+			else return;
+			level.index = Math.max(0, this.rows.findIndex((x) => x.kind !== 'heading'));
+		}
+	}
+
+	async choose(item) {
+		if (!item || item === this.busy) return;
+		this.busy = item;
+		const { level } = this;
+		if (level.filter && level.items.includes(item)) Object.assign(level, { filter: '', index: level.items.indexOf(item) });
+		try {
+			await this.enter(item);
+		} finally {
+			if (this.busy === item) this.busy = null;
+		}
+	}
+
+	closeOverlay() {
+		this.overlay = null;
+		this.say('');
+	}
+
+	openMedia(x) {
+		this.open(x.url);
+		this.say(`Opened in the browser: ${oneLine(x.label || x.url)}`);
+	}
+	enlarge(x) {
+		const size = fit(x.w, x.h, this.chatWidth - 2, this.height) ?? { cols: Math.min(60, this.chatWidth - 2), rows: Math.min(20, this.height) };
+		this.overlay = { pic: { media: x, ...size } };
+		this.say('Any key or click closes the picture.');
+	}
+
+	async mouse(button, x, y) {
+		if (button === 64 || button === 65) {
+			const by = button === 64 ? 1 : -1;
+			if (this.overSide(x)) {
+				if (this.sideTab === 'keys') this.sideTop -= by * WHEEL;
+				else this.newsAt = Math.max(0, Math.min(this.news.length - 1, this.newsAt - by));
+				return;
+			}
+			if (x < this.listWidth) {
+				const { level, rows } = this;
+				let i = Math.max(0, Math.min(rows.length - 1, level.index - by * WHEEL));
+				while (rows[i]?.kind === 'heading') i -= by;
+				if (rows[i]) level.index = i;
+				return;
+			}
+			if (!this.channel || this.overlay) return;
+			this.picked = '';
+			if (by > 0 && this.scroll + this.height >= this.total) await this.older();
+			this.scroll = Math.max(0, this.scroll + by * WHEEL);
+			return;
+		}
+		if (button !== 0 && button !== 2) return;
+		const { menu } = this.overlay ?? {};
+		const inChat = x >= this.listWidth && !(this.sideWidth && x >= this.size.cols - SIDE);
+		if (menu && button === 0 && inChat && y > 2 && menu.items[y - 3 + menu.top]) return this.runAction(menu.items[y - 3 + menu.top]);
+		if (this.overlay) return this.closeOverlay();
+		if (button === 2) return this.rightClick(x, y);
+		if (y > this.height) return void (y === this.size.rows - 1 && (this.focus = 'write'));
+		const bar = x - (this.size.cols - SIDE_BAR);
+		if (y === 0 && bar >= 0) return this.toggleSide(SIDE_TABS[Math.min(SIDE_TABS.length - 1, Math.floor(bar / (SIDE_BAR / SIDE_TABS.length)))][0]);
+		if (this.overSide(x)) {
+			const i = this.sideRows?.[y - 1];
+			if (this.sideTab !== 'news' || i === undefined) return;
+			this.newsAt = i;
+			return this.openNews(this.news[i]);
+		}
+		if (x < this.listWidth) {
+			this.focus = 'list';
+			if (y === 0) {
+				if (this.gifs) return void (this.gifs = null);
+				let end = 0;
+				for (const [id, name] of TABS) if (x < (end += name.length + 2)) return this.show(id);
+				return;
+			}
+			const i = this.top + y - 2;
+			const item = y > 1 ? this.rows[i] : null;
+			if (!item || item.kind === 'heading') return;
+			this.level.index = i;
+			this.drawSoon();
+			return this.choose(item);
+		}
+		const hit = this.view?.[y - 1];
+		if (!hit?.id) return;
+		if (hit.media?.url) return hit.media.image && hit.media.kind !== 'video' && hit.media.kind !== 'link' ? this.enlarge(hit.media) : this.openMedia(hit.media);
+		this.focus = 'messages';
+		this.picked = hit.id;
+	}
+
+	rightClick(x, y) {
+		if (y < 1 || y > this.height) return;
+		if (this.overSide(x)) {
+			const i = this.sideTab === 'news' ? this.sideRows?.[y - 1] : undefined;
+			if (i === undefined) return;
+			this.newsAt = i;
+			this.focus = 'side';
+		} else if (x < this.listWidth) {
+			const i = this.top + y - 2;
+			if (y < 2 || !this.rows[i] || this.rows[i].kind === 'heading') return;
+			this.level.index = i;
+			this.focus = 'list';
+		} else {
+			const hit = this.view?.[y - 1];
+			if (!hit?.id) return;
+			this.picked = hit.id;
+			this.focus = 'messages';
+		}
+		return this.actions();
+	}
+
+	async messageKey(text, k) {
+		const i = this.messages.findIndex((m) => m.id === this.picked);
+		const m = this.messages[i];
+		if (k.name === 'up') {
+			if (i === 0) await this.older();
+			const now = this.messages.findIndex((x) => x.id === this.picked);
+			this.picked = this.messages[now < 0 ? this.messages.length - 1 : Math.max(0, now - 1)]?.id ?? '';
+			return;
+		}
+		if (k.name === 'down') return void (this.picked = this.messages[Math.min(this.messages.length - 1, i + 1)]?.id ?? '');
+		if (k.name === 'escape') return void ((this.focus = 'write'), (this.picked = ''), (this.scroll = 0));
+		if (!m) return;
+		const mine = m.author.id === this.me.id;
+		if (text === 'r') this.begin('reply', m);
+		else if (text === '+') this.begin('react', m);
+		else if (text === 'e') {
+			if (!mine) throw new UserError('You can only edit your own messages.');
+			this.begin('edit', m);
+		} else if (text === 'd' || k.name === 'delete') {
+			if (!mine) throw new UserError('You can only delete your own messages.');
+			if (this.sure !== m.id) {
+				this.sure = m.id;
+				return this.say('Press it again to delete this message for everyone.', 'warn');
+			}
+			this.sure = '';
+			await this.removeMessage(m);
+		} else if (text === 'o') {
+			const x = media(m).find((y) => y.url);
+			if (!x) throw new UserError('Nothing to open in this message.');
+			this.openMedia(x);
+		} else if (text === 'v') {
+			const x = media(m).find((y) => y.image);
+			if (!x) throw new UserError('No picture in this message. Press o to open files and videos.');
+			this.enlarge(x);
+		}
+	}
+
+	type(text) {
+		const add = graphemes(clean(text));
+		this.text.splice(this.cursor, 0, ...add);
+		this.cursor += add.length;
+	}
+
+	async writeKey(text, k) {
+		if (k.name === 'return') return this.submit();
+		if (k.ctrl && k.name === 'n') return this.type('\n');
+		if (k.name === 'escape') {
+			if (this.mode) this.setText('');
+			else this.focus = 'list';
+			this.mode = null;
+		} else if (k.name === 'backspace') {
+			if (this.cursor) this.text.splice(--this.cursor, 1);
+		} else if (k.name === 'delete') this.text.splice(this.cursor, 1);
+		else if (k.name === 'left') this.cursor = Math.max(0, this.cursor - 1);
+		else if (k.name === 'right') this.cursor = Math.min(this.text.length, this.cursor + 1);
+		else if (k.name === 'home') this.cursor = 0;
+		else if (k.name === 'end') this.cursor = this.text.length;
+		else if (k.ctrl && k.name === 'u') this.setText('');
+		else if (text && !k.ctrl && !k.meta) this.type(text);
+	}
+
+	get size() {
+		return { cols: this.output.columns || 80, rows: this.output.rows || 24 };
+	}
+	get wide() {
+		return this.size.cols >= SIDE_FROM;
+	}
+	get sideTab() {
+		return this.side === undefined ? (this.wide ? 'keys' : null) : this.side;
+	}
+	get sideWidth() {
+		return this.wide && this.sideTab ? SIDE : 0;
+	}
+	overSide(x) {
+		return !!this.sideTab && (this.wide ? x >= this.size.cols - SIDE : x >= this.listWidth);
+	}
+	get listWidth() {
+		const { cols } = this.size;
+		return cols < 70 ? (this.focus === 'list' && !this.overlay ? cols : 0) : Math.max(28, Math.min(36, Math.floor((cols - this.sideWidth) / 3)));
+	}
+	get chatWidth() {
+		const side = this.sideWidth;
+		return Math.max(10, this.size.cols - this.listWidth - (this.listWidth ? 1 : 0) - (side ? side + 1 : 0));
+	}
+	get height() {
+		return Math.max(1, this.size.rows - 4);
+	}
+
+	linesOf(i) {
+		const m = this.messages[i];
+		const before = this.messages[i - 1];
+		const max = this.chatWidth - 2;
+		const rows = Math.min(PICTURE.rows, Math.max(1, this.height - 2));
+		const known = this.cache.get(m);
+		if (known && known.before === before?.id && known.max === max && known.rows === rows) return known.lines;
+		const place = (x) => {
+			const size = fit(x.w, x.h, Math.min(PICTURE.cols, max - 2), rows);
+			return size && { media: x, ...size };
+		};
+		const lines = messageLines(m, { before, max, me: this.me.id, channels: this.names, place });
+		for (const l of lines) l.id = m.id;
+		this.cache.set(m, { before: before?.id, max, rows, lines });
+		return lines;
+	}
+	lines() {
+		return this.messages.flatMap((_, i) => this.linesOf(i));
+	}
+
+	listPane(rows) {
+		const items = this.rows;
+		const { index, title, filter } = this.level;
+		const fresh = (x) => this.unread.has(x.id) || (x.kind === 'guild' && this.newServers.has(x.id));
+		this.newServers = new Set(this.unread.values());
+		const marks = { servers: [...this.newServers].some(Boolean), direct: this.newServers.has('') };
+		const bar = TABS.map(([id, name]) => [id === this.tab ? 'pick' : marks[id] ? 'unread' : 'dim', `${marks[id] ? '*' : ' '}${name} `]);
+		const out = [this.gifs ? [['pick', ' Back ']] : bar, [['bold', ` ${title}`], ['warn', filter ? `  search: ${filter}` : '']]];
+		const room = rows - 1;
+		const top = (this.top = Math.max(0, Math.min(index - Math.floor(room / 2), items.length - room)));
+		for (let r = 0; r < room; r++) {
+			const x = items[top + r];
+			if (!x) out.push(!items.length && !r ? [['dim', this.tab === 'channels' ? ' Choose a server first.' : ' Nothing here yet.']] : []);
+			else if (x.kind === 'heading') out.push([['dim', ` ${x.label}`]]);
+			else {
+				const isNew = fresh(x);
+				const chosen = top + r === index;
+				const open = x.id === this.channel?.id || (x.kind === 'guild' && x.id === this.server);
+				out.push([[chosen && this.focus === 'list' ? 'pick' : isNew ? 'unread' : open ? 'bold' : '', `${isNew ? '*' : ' '}${x.mark ? `${x.mark} ` : ''}${x.label}`]]);
+			}
+		}
+		return out;
+	}
+
+	picture(pic, row) {
+		let p = this.now.get(pic);
+		if (!p) {
+			p = this.pictures.show(pic);
+			this.now.set(pic, p);
+			if (p.next) this.due = Math.min(this.due, p.next);
+		}
+		if (p.lines) return ['', p.lines[row], pic.cols];
+		return ['dim', row ? '' : p.failed ? '(no preview, press o to open)' : 'loading picture...'];
+	}
+
+	sidePane(rows, max) {
+		if (this.sideTab === 'keys') {
+			this.sideTop = Math.max(0, Math.min(this.sideTop, KEYS.length - rows));
+			return KEYS.slice(this.sideTop, this.sideTop + rows).map(([key, what]) => (what ? [['name', ` ${key.padEnd(12)}`], ['', what]] : [['dim', ` ${key}`]]));
+		}
+		if (this.awake) this.newsSeen = true;
+		this.sideRows = [];
+		if (!this.news.length) return [[['dim', ' Nothing new yet.']], [['dim', ' Messages, mentions, reactions,']], [['dim', ' friend requests and calls']], [['dim', ' show up here.']]];
+		const today = new Date().toDateString();
+		const all = this.news.flatMap((n, i) => {
+			const at = new Date(n.at);
+			const when = at.toDateString() === today ? at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : at.toLocaleDateString([], { day: 'numeric', month: 'short' });
+			const chosen = this.focus === 'side' && i === this.newsAt;
+			return [[[chosen ? 'pick' : 'name', ` ${n.who || 'Discord'}`], ['dim', `  ${when}`]], ...wrap(n.text.slice(0, 300), max - 4).slice(0, 2).map((l) => [['', `   ${l}`]])].map((line) => ({ i, line }));
+		});
+		const first = all.findIndex((l) => l.i === this.newsAt);
+		const top = Math.max(0, Math.min(first - Math.floor(rows / 3), all.length - rows));
+		const view = all.slice(top, top + rows);
+		this.sideRows = view.map((l) => l.i);
+		return view.map((l) => l.line);
+	}
+
+	chatPane(rows) {
+		this.view = [];
+		if (this.overlay) {
+			const { menu, pic } = this.overlay;
+			if (menu) {
+				menu.top = Math.max(0, menu.index - (rows - 3));
+				return [[], [['bold', `  ${menu.title}`]], ...menu.items.map((a, i) => [['', '  '], [i === menu.index ? 'pick' : a.danger ? 'bad' : '', ` ${a.label} `]]).slice(menu.top)];
+			}
+			return Array.from({ length: Math.min(rows, pic.rows) }, (_, r) => [['', ' '], this.picture(pic, r)]);
+		}
+		if (!this.channel) return [[], [['dim', '  Choose a server or a friend on the left.']]];
+		const all = this.lines();
+		this.total = all.length;
+		const first = this.picked ? all.findIndex((l) => l.id === this.picked) : -1;
+		if (first >= 0) {
+			const last = all.findLastIndex((l) => l.id === this.picked);
+			const bottom = all.length - this.scroll;
+			if (last >= bottom) this.scroll = all.length - last - 1;
+			if (first < bottom - rows) this.scroll = all.length - Math.min(first + rows, all.length);
+		}
+		this.scroll = Math.max(0, Math.min(this.scroll, all.length - rows));
+		const end = all.length - this.scroll;
+		this.view = all.slice(Math.max(0, end - rows), end);
+		while (this.view.length < rows) this.view.unshift({ line: [] });
+		return this.view.map((l) => {
+			const mark = l.id && l.id === this.picked ? ['warn', '| '] : ['', '  '];
+			return l.pic ? [mark, ['', '  '], this.picture(l.pic, l.row)] : [mark, ...l.line];
+		});
+	}
+
+	writing(max) {
+		const show = (g) => (g === '\n' ? '\u21b5' : g);
+		let start = this.cursor;
+		let used = 0;
+		while (start > 0 && used + width(show(this.text[start - 1])) < max) used += width(show(this.text[--start]));
+		return { text: this.text.slice(start).map(show).join(''), at: used };
+	}
+
+	frame() {
+		const { cols } = this.size;
+		const rows = this.height;
+		const [listW, chatW] = [this.listWidth, this.chatWidth];
+		this.now = new Map();
+		this.due = Infinity;
+		const list = listW ? this.listPane(rows) : [];
+		const c = this.channel;
+		const state = { live: '', connecting: '  connecting...', refused: '  not connected' }[this.live];
+		const chat = [[['bold', c ? ` ${c.mark ?? '#'} ${c.label}` : ' discord-cli'], ['warn', state], ['dim', this.scroll ? '  (older messages)' : '']], ...this.chatPane(rows)];
+		const sideW = this.sideWidth;
+		const side = this.sideTab ? this.sidePane(rows, sideW || chatW) : [];
+		const line = '\x1b[90m|\x1b[0m';
+		const fresh = { news: !this.newsSeen };
+		const bar = SIDE_TABS.map(([id, name]) => [id === this.sideTab ? 'pick' : fresh[id] ? 'unread' : 'dim', `${fresh[id] ? '*' : ' '}${name} `]);
+		const out = Array.from({ length: rows + 1 }, (_, r) => {
+			if (listW >= cols) return paint(list[r] ?? [], cols);
+			const left = listW ? paint(list[r] ?? [], listW) + line : '';
+			if (!r) return left + (sideW ? paint(chat[0], chatW) + line + paint([], sideW - SIDE_BAR) : paint(chat[0], chatW - SIDE_BAR)) + paint(bar, SIDE_BAR);
+			if (sideW) return left + paint(chat[r] ?? [], chatW) + line + paint(side[r - 1] ?? [], sideW);
+			return left + paint((this.sideTab && !this.overlay ? side[r - 1] : chat[r]) ?? [], chatW);
+		});
+		for (const [id, t] of this.typing) if (t.until < Date.now()) this.typing.delete(id);
+		const typing = this.typing.size ? `${[...this.typing.values()].map((t) => t.name).join(', ')} is typing...` : '';
+		out.push(paint([['dim', '-'.repeat(cols)]], cols));
+		out.push(paint([[this.note?.style ?? 'dim', ` ${this.note?.text || typing}`]], cols - 1));
+		const label = ` ${this.mode ? `${this.mode.label} (Esc cancels)` : this.sending ? 'Sending' : 'Write'}> `;
+		const w = this.writing(cols - width(label) - 1);
+		out.push(paint([[this.focus === 'write' ? 'bold' : 'dim', label], ['', w.text]], cols - 1));
+		return { lines: out, column: width(label) + w.at + 1 };
+	}
+
+	draw() {
+		clearTimeout(this.soon);
+		clearTimeout(this.nextFrame);
+		this.soon = null;
+		if (this.ended || !this.quit) return;
+		const { lines, column } = this.frame();
+		let out = '';
+		lines.forEach((l, i) => {
+			if (l !== this.shown[i]) out += `\x1b[${i + 1};1H${l}\x1b[K`;
+		});
+		this.shown = lines;
+		const cursor = this.focus === 'write' ? `\x1b[${lines.length};${column}H\x1b[?25h` : '';
+		if (out || cursor !== this.wasCursor) this.output.write(`\x1b[?2026h\x1b[?25l${out}${cursor}\x1b[?2026l`);
+		this.wasCursor = cursor;
+		if (this.due < Infinity && this.awake) this.nextFrame = setTimeout(() => this.draw(), Math.max(this.due, 30));
+	}
+
+	drawSoon() {
+		this.soon ??= setTimeout(() => this.draw(), 5);
+	}
+}

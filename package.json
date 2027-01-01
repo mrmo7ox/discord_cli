@@ -1,0 +1,24 @@
+{
+  "name": "discord-cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Discord in your terminal",
+  "type": "module",
+  "bin": {
+    "discord-cli": "bin/discord-cli.js"
+  },
+  "scripts": {
+    "start": "node bin/discord-cli.js",
+    "test": "node --test",
+    "build": "node scripts/build.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "author": "mrmo7ox",
+  "repository": "github:mrmo7ox/discord_cli",
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "postject": "^1.0.0-alpha.6"
+  }
+}
