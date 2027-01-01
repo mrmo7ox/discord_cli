@@ -52,6 +52,8 @@ Screens are drawn with coloured blocks, so the bigger the window the better. Use
 
 The people watching you see a normal 720p picture, without the computer's sound. On Mac, allow screen recording for your terminal first. On Linux it only works on X11. You can't send your own camera yet.
 
+Right-click a voice room, a group or a person to join and watch their screen, or to share yours. If a share doesn't show up, `video.log` in the `.discord-cli` folder of your home says how many packets got lost. It has no names, messages or token in it.
+
 ## Build
 
 ```

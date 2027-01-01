@@ -12,9 +12,26 @@ const CODECS = [
 ];
 const VIDEO = 1;
 const DAVE_H264 = 4;
-const DELAY = Buffer.from([0x62, 0, 0, 10]);
+const RID = Buffer.from('100');
+const WAYS = [
+	{ name: 'full', tags: ['time', 'order', 'delay', 'rid'] },
+	{ name: 'order and delay', tags: ['order', 'delay'] },
+	{ name: 'small', tags: ['time', 'order', 'delay', 'rid'], max: 500 },
+	{ name: 'delay', tags: ['delay'] },
+	{ name: 'bare', tags: [] },
+	{ name: 'small and bare', tags: [], max: 500 }
+];
+const JUDGE = 2000;
+const ENOUGH = 60;
+const TOO_MANY = 0.3;
+let goodWay = 0;
 const AT_ONCE = 24;
 const REMEMBER = 1024;
+const PER_MS = 0.7;
+const REPEATS_PER_MS = 0.2;
+const REPEAT_GAP = 60;
+const REPEAT_TRIES = 8;
+const REPEATS_WAITING = 100;
 const REPORT = 5000;
 const BEG = 500;
 const FRAME = 960;
@@ -40,7 +57,9 @@ export class Voice {
 		this.screens = new Map();
 		this.sent = new Map();
 		this.line = [];
-		Object.assign(this, { eye: null, picture: randomInt(65536), again: randomInt(65536), clock: randomInt(2 ** 32 - 1), packets: 0, octets: 0 });
+		this.repeats = [];
+		Object.assign(this, { way: goodWay, order: 0, tried: new Map(), round: { sent: 0, missed: 0 }, credit: 0, spare: 0, paced: 0 });
+		Object.assign(this, { eye: null, stats: { sent: 0, waiting: 0, repeated: 0, asked: 0, keys: 0, got: 0, unreadable: 0, trouble: '' }, picture: randomInt(65536), again: randomInt(65536), clock: randomInt(2 ** 32 - 1), packets: 0, octets: 0 });
 		this.clients = new Set();
 		this.steps = new Map();
 	}
@@ -84,6 +103,7 @@ export class Voice {
 		}
 		else if (op === 4) {
 			this.mode = d.mode;
+			this.codec = d.video_codec;
 			this.key = Buffer.from(d.secret_key);
 			this.startPrivacy(d.dave_protocol_version ?? 0);
 			this.ready = this.worked = true;
@@ -103,6 +123,7 @@ export class Voice {
 			for (const [ssrc, v] of this.screens) if (v.user === d.user_id) this.screens.delete(ssrc);
 			this.on('left', d.user_id);
 		} else if (op === 21) this.prepare(d.transition_id, d.protocol_version);
+		else if (op === 15) this.stats.wanted = d;
 		else if (op === 22) this.execute(d.transition_id);
 		else if (op === 24 && d.epoch === 1) this.startPrivacy(d.protocol_version);
 	}
@@ -117,14 +138,17 @@ export class Voice {
 				if (op === 25) return this.mls.setExternalSender(body);
 				const { commit, welcome } = this.mls.processProposals(body[0], body.subarray(1), this.known);
 				if (commit) this.sendBinary(28, welcome ? Buffer.concat([commit, welcome]) : commit);
-			} catch {}
+			} catch (e) {
+				this.stats.trouble = `${op}: ${e.message}`;
+			}
 		} else if (op === 29 || op === 30) {
 			const step = body.readUInt16BE(0);
 			try {
 				if (op === 30) this.mls.processWelcome(body.subarray(2), this.known);
 				else if (!this.mls.processCommit(body.subarray(2), this.known)) return;
 				this.mls.prepareTransition(step, this.mls.protocolVersion);
-			} catch {
+			} catch (e) {
+				this.stats.trouble = `${op}: ${e.message}`;
 				return this.repair(step);
 			}
 			if (!step) return void ((this.repairing = false), (this.last = 0));
@@ -321,6 +345,7 @@ export class Voice {
 				v.frames ??= new Frames({
 					frame: (data, key) => {
 						const open = this.decrypt(user, VIDEO, data);
+						this.stats[open ? 'got' : 'unreadable']++;
 						if (open) this.on('picture', { user, data: open, key });
 						else this.beg();
 					},
@@ -391,7 +416,12 @@ export class Voice {
 		for (let at = 0; at + 12 <= data.length; ) {
 			const size = (data.readUInt16BE(at + 2) + 1) * 4;
 			const [kind, type] = [data[at] & 31, data[at + 1]];
-			if (type === 206 && (kind === 1 || kind === 4)) this.on('key');
+			const name = `${type}/${kind}`;
+			if (type >= 205) this.stats.control = { ...this.stats.control, [name]: (this.stats.control?.[name] ?? 0) + 1 };
+			if (type === 206 && (kind === 1 || kind === 4)) this.stats.keys++;
+			if (type === 201 || type === 200)
+				for (let i = at + (type === 200 ? 28 : 8), n = 0; n < kind && i + 12 <= data.length; i += 24, n++)
+					if (data.readUInt32BE(i) === this.mine.ssrc) this.stats.arrived = { part: Math.round(data[i + 4] / 2.56), lost: data.readUIntBE(i + 5, 3), last: data.readUInt16BE(i + 10) };
 			if (type === 205 && kind === 1)
 				for (let i = at + 12; i + 4 <= Math.min(data.length, at + size); i += 4) {
 					const first = data.readUInt16BE(i);
@@ -415,6 +445,8 @@ export class Voice {
 		clearInterval(this.reporting);
 		this.from = Date.now();
 		this.reporting = setInterval(() => this.tell(), REPORT);
+		clearInterval(this.judging);
+		this.judging = setInterval(() => this.judge(), JUDGE);
 	}
 	get moment() {
 		return (this.clock + Math.round((Date.now() - this.from) * 90)) % 2 ** 32;
@@ -433,18 +465,21 @@ export class Voice {
 	film(frame) {
 		if (!this.ready || !this.from) return false;
 		if (this.version) {
-			if (!this.mls?.ready || !this.mls.canEncrypt) return false;
+			if (!this.mls?.ready || !this.mls.canEncrypt) return void this.stats.waiting++;
 			try {
 				frame = this.mls.encrypt(VIDEO, DAVE_H264, frame);
-			} catch {
+			} catch (e) {
+				this.stats.trouble = `picture: ${e.message}`;
 				return false;
 			}
 		}
+		this.stats.sent++;
 		const time = this.moment;
-		const all = pack(frame);
+		const all = pack(frame, WAYS[this.way].max);
 		all.forEach((data, i) => {
 			this.picture = (this.picture + 1) & 0xffff;
-			const p = { time, last: i === all.length - 1, data };
+			const p = { time, last: i === all.length - 1, data, way: this.way };
+			this.round.sent++;
 			this.sent.delete(this.picture);
 			this.sent.set(this.picture, p);
 			if (this.sent.size > REMEMBER) this.sent.delete(this.sent.keys().next().value);
@@ -454,27 +489,88 @@ export class Voice {
 		});
 		return true;
 	}
-	post(type, seq, ssrc, { time, last }, data) {
-		const header = Buffer.alloc(16);
-		header[0] = 0x90;
+	post(type, seq, ssrc, { time, last }, data, line = this.line) {
+		const header = Buffer.alloc(12);
+		header[0] = 0x80;
 		header[1] = type | (last ? 128 : 0);
 		header.writeUInt16BE(seq, 2);
 		header.writeUInt32BE(time, 4);
 		header.writeUInt32BE(ssrc, 8);
-		header.writeUInt32BE(0xbede0001, 12);
-		this.line.push(this.seal(header, Buffer.concat([DELAY, data])));
+		line.push([header, data]);
 		if (!this.pacing) this.pace();
 	}
+	tagged(header, data) {
+		const { tags } = WAYS[this.way];
+		if (!tags.length) return [header, data];
+		this.order = (this.order + 1) & 0xffff;
+		const make = {
+			time: () => [3, Math.floor(((Date.now() % 64_000) / 1000) * 2 ** 18), 3],
+			order: () => [5, this.order, 2],
+			delay: () => [6, 10, 3],
+			rid: () => [(header[1] & 127) === AGAIN ? 12 : 11, RID.readUIntBE(0, 3), 3]
+		};
+		const list = tags.map((t) => {
+			const [id, value, size] = make[t]();
+			const b = Buffer.alloc(size + 1);
+			b[0] = (id << 4) | (size - 1);
+			b.writeUIntBE(value, 1, size);
+			return b;
+		});
+		const size = list.reduce((n, b) => n + b.length, 0);
+		const words = Math.ceil(size / 4);
+		const start = Buffer.alloc(4);
+		start.writeUInt16BE(0xbede);
+		start.writeUInt16BE(words, 2);
+		header[0] |= 0x10;
+		return [Buffer.concat([header, start]), Buffer.concat([...list, Buffer.alloc(words * 4 - size), data])];
+	}
+	judge() {
+		const { sent, missed } = this.round;
+		if (sent < ENOUGH) return;
+		const part = missed / sent;
+		this.round = { sent: 0, missed: 0 };
+		this.stats.missing = Math.round(part * 100);
+		if (this.tried.size >= WAYS.length) return;
+		if (part <= TOO_MANY) return void (missed && (goodWay = this.way));
+		this.tried.set(this.way, part);
+		const next = WAYS.findIndex((_, i) => !this.tried.has(i));
+		this.way = next < 0 ? [...this.tried].sort((a, b) => a[1] - b[1])[0][0] : next;
+	}
 	pace() {
-		for (const p of this.line.splice(0, AT_ONCE)) this.toServer(p);
-		this.pacing = this.line.length ? setTimeout(() => this.pace(), 4) : null;
+		const now = performance.now();
+		const gone = now - this.paced;
+		this.paced = now;
+		this.credit = Math.min(AT_ONCE, this.credit + gone * PER_MS);
+		this.spare = Math.min(AT_ONCE, this.spare + gone * REPEATS_PER_MS);
+		for (; this.credit >= 1; this.credit--) {
+			const again = !this.line.length && this.spare >= 1;
+			const p = again ? this.repeats.shift() : this.line.shift();
+			if (!p) break;
+			if (again) this.spare--;
+			this.toServer(this.seal(...this.tagged(...p)));
+		}
+		this.pacing = this.line.length || this.repeats.length ? setTimeout(() => this.pace(), 4) : null;
 	}
 	repeat(seq) {
 		const p = this.sent.get(seq);
-		if (!p) return;
+		this.stats.asked++;
+		const now = performance.now();
+		if (p && !p.missed) {
+			p.missed = true;
+			if (p.way === this.way) this.round.missed++;
+			this.stats[p.last ? 'missedLast' : 'missedOther'] = (this.stats[p.last ? 'missedLast' : 'missedOther'] ?? 0) + 1;
+		}
+		if (!p || p.tries >= REPEAT_TRIES || now - p.at < REPEAT_GAP || this.repeats.length >= REPEATS_WAITING) return;
+		p.at = now;
+		p.tries = (p.tries ?? 0) + 1;
+		this.stats.repeated++;
 		this.again = (this.again + 1) & 0xffff;
 		const data = Buffer.concat([Buffer.from([seq >> 8, seq & 255]), p.data]);
-		this.post(AGAIN, this.again, this.mine.rtx, p, data);
+		this.post(AGAIN, this.again, this.mine.rtx, p, data, this.repeats);
+	}
+
+	report() {
+		return { on: !!this.ready, way: WAYS[this.way].name, tried: [...this.tried].map(([i, n]) => `${WAYS[i].name}: ${Math.round(n * 100)}% lost`), mode: this.mode, codec: this.codec, private: this.version, secured: !!this.mls?.ready && !!this.mls.canEncrypt, others: this.clients.size, packets: this.packets, last: this.picture, ...this.stats };
 	}
 
 	lost(code) {
@@ -506,6 +602,7 @@ export class Voice {
 		clearInterval(this.timer);
 		clearTimeout(this.retry);
 		clearInterval(this.looking);
+		clearInterval(this.judging);
 		clearInterval(this.reporting);
 		clearTimeout(this.pacing);
 		this.closeUdp();

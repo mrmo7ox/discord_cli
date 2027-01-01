@@ -39,7 +39,7 @@ const REN = { id: '61', username: 'ren' };
 const READY = {
 	session_id: 'abc',
 	user: ME,
-	guilds: [{ id: G, owner_id: '9', roles: [{ id: G, permissions: '1024' }], members: [{ user: ME, roles: [] }, { user: REN, roles: [] }, { user: { id: '62', username: 'ghost' }, roles: [] }], channels: [{ id: V, type: 2, name: 'room' }, { id: '24', type: 2, name: 'staff room', permission_overwrites: [{ id: G, allow: '0', deny: '1024' }] }], voice_states: [{ user_id: '61', channel_id: V, self_mute: true }, { user_id: '62', channel_id: '24' }] }]
+	guilds: [{ id: G, owner_id: '9', roles: [{ id: G, permissions: '1050112' }], members: [{ user: ME, roles: [] }, { user: REN, roles: [] }, { user: { id: '62', username: 'ghost' }, roles: [] }], channels: [{ id: V, type: 2, name: 'room' }, { id: '24', type: 2, name: 'staff room', permission_overwrites: [{ id: G, allow: '0', deny: '1024' }] }], voice_states: [{ user_id: '61', channel_id: V, self_mute: true }, { user_id: '62', channel_id: '24' }] }]
 };
 const click = (x, y) => input.write(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
 const chunk = (name, data) => {
@@ -106,7 +106,7 @@ before(async () => {
 		if (p === '/users/@me/relationships' && req.method === 'GET') return reply(people);
 		if (p.startsWith('/channels/') && p.endsWith('/invites')) return reply({ code: 'xyz' });
 		if (p === '/users/@me/channels') return reply([{ id: DM, type: 1, recipients: [SAM], last_message_id: '5' }]);
-		if (p === `/guilds/${G}`) return reply({ id: G, owner_id: '9', roles: [{ id: G, permissions: '1024' }] });
+		if (p === `/guilds/${G}`) return reply({ id: G, owner_id: '9', roles: [{ id: G, permissions: '1050112' }] });
 		if (p === `/guilds/${G}/members/1`) return reply({ roles: [] });
 		if (p === `/guilds/${G}/channels`)
 			return reply([{ id: '20', type: 4, name: 'talk', position: 0 }, { id: T, type: 0, name: 'general', position: 1, parent_id: '20' }, { id: V, type: 2, name: 'room', position: 0, parent_id: '20' }, { id: FORUM, type: 15, name: 'help-desk', position: 3, parent_id: '20' }, { id: HIDDEN, type: 0, name: 'secret', position: 2, permission_overwrites: [{ id: G, allow: '0', deny: '1024' }] }]);
@@ -732,6 +732,47 @@ test('sound settings, volume, hold to talk and watching', async (t) => {
 	press('\x1b');
 	await until(() => view.stopped && !chat.overlay, 'stopped');
 	await hangUp();
+});
+test('right-click on a room or a person in it joins and watches, only when allowed', async (t) => {
+	const voice = new FakeVoice({ dave: 0, channel: V });
+	await voice.start();
+	t.after(() => voice.stop());
+	const roomRow = () => screen().split('\n').findIndex((l) => l.slice(0, 20).includes('~ room')) + 1;
+	chat.overlay = null;
+	emit('VOICE_STATE_UPDATE', { user_id: REN.id, guild_id: G, channel_id: V, self_stream: true, session_id: 'r' });
+	chat.show('channels');
+	await sees(', live');
+	const room = chat.calls.rooms.get(V);
+	room.rights = { join: false, share: false };
+	right(5, roomRow());
+	await sees('Mark as read');
+	assert.doesNotMatch(screen(), /watch the screen|share your screen|Join the voice room/);
+	press('\x1b');
+	await until(() => !chat.overlay, 'closed');
+	room.rights = { join: true, share: true };
+	right(5, roomRow());
+	await sees('Join and watch the screen of ren');
+	assert.match(screen(), /Join and share your screen/);
+	press('\x1b');
+	await until(() => !chat.overlay, 'closed again');
+	right(8, rowOf('    ren'));
+	await sees('Join and watch the screen of ren');
+	let watched = null;
+	chat.watch = (...a) => (watched = a);
+	t.after(() => delete chat.watch);
+	press('\r');
+	await until(() => asked().at(-1).channel_id === V, 'asked to join');
+	assert.equal(watched, null, 'waits for the call');
+	here(V, { guild_id: G, member: { user: ME } });
+	emit('VOICE_SERVER_UPDATE', { guild_id: G, endpoint: voice.endpoint, token: 'T' });
+	await until(() => watched, 'watching');
+	assert.deepEqual([watched[0].id, watched[1]], [REN.id, 'screen']);
+	right(5, roomRow());
+	await sees(' Watch the screen of ren');
+	assert.match(screen(), / Share your screen/);
+	chat.overlay = null;
+	await hangUp();
+	emit('VOICE_STATE_UPDATE', { user_id: REN.id, guild_id: G, channel_id: V, self_mute: true, session_id: 'r' });
 });
 test('right-click actions on messages: nothing is deleted without a yes', async () => {
 	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === T));

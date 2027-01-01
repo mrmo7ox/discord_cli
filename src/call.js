@@ -7,10 +7,11 @@ import { Voice } from './voice.js';
 const PATIENCE = 20_000;
 const TRIES = 3;
 const LIGHT = 400;
+const NOTE_EVERY = 5000;
 
 export class Call {
-	constructor({ item, me, gateway, on, mute = false, deaf = false, lib = native(), settings = {}, makeSound = (...a) => new Sound(...a), makeScreen = (o) => new Screen(o), makeCapture = (o) => new Capture(o) }) {
-		Object.assign(this, { item, me, gateway, on, mute, deaf, lib, settings, makeSound, makeScreen, makeCapture, channel: item.id, guild: item.guild ?? null, state: 'joining', tries: 0 });
+	constructor({ item, me, gateway, on, mute = false, deaf = false, lib = native(), note = () => {}, settings = {}, makeSound = (...a) => new Sound(...a), makeScreen = (o) => new Screen(o), makeCapture = (o) => new Capture(o) }) {
+		Object.assign(this, { item, me, gateway, on, mute, deaf, lib, note, settings, makeSound, makeScreen, makeCapture, channel: item.id, guild: item.guild ?? null, state: 'joining', tries: 0 });
 		this.speaking = new Map();
 	}
 
@@ -124,6 +125,11 @@ export class Call {
 		}
 	}
 
+	follows(what, voice) {
+		const write = () => this.note(what, voice()?.report() ?? 'not connected');
+		const timer = setInterval(write, NOTE_EVERY);
+		return () => (clearInterval(timer), write());
+	}
 	watchUser(user, kind) {
 		this.unwatch();
 		const w = (this.watch = { user, kind, stream: null });
@@ -133,6 +139,7 @@ export class Call {
 			need: mine(() => (kind === 'camera' ? this.voice : w.stream?.voice)?.beg()),
 			failed: mine((why) => this.unwatch(why))
 		});
+		w.rest = this.follows(`watch ${kind}`, () => (kind === 'camera' ? this.voice : w.stream?.voice));
 		if (kind === 'camera') {
 			if (this.plain) return this.unwatch("Cameras don't work in this call.");
 			return this.voice?.look(user);
@@ -152,6 +159,8 @@ export class Call {
 		const w = this.watch;
 		if (!w) return;
 		this.watch = null;
+		w.rest();
+		this.note('watch ended', why);
 		w.screen.stop();
 		w.stream?.end();
 		if (w.kind === 'camera') this.voice?.look(null);
@@ -174,12 +183,15 @@ export class Call {
 				this.on('sharing');
 			})
 		});
+		s.rest = this.follows('share', () => s.stream.voice);
 		s.stream.start();
 	}
 	unshare(why = '') {
 		const s = this.share;
 		if (!s) return;
 		this.share = null;
+		s.rest();
+		this.note('share ended', why);
 		s.capture.stop();
 		s.stream.end();
 		this.on('unshared', why);

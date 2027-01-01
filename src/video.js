@@ -8,7 +8,7 @@ const END = Buffer.from([0, 0, 0, 1, 9, 0xf0]);
 const REPLAY = 12_000_000;
 const BEHIND = 6_000_000;
 const SETTLE = 150;
-export const SHARE = { width: 1280, height: 720, fps: 30, rate: 3_000_000 };
+export const SHARE = { width: 1280, height: 720, fps: 30, rate: 2_000_000 };
 
 const HOW = { win32: 'winget install ffmpeg', darwin: 'brew install ffmpeg', linux: 'sudo apt install ffmpeg' };
 export const noFfmpeg = () => new UserError(`Video needs ffmpeg. Install it with: ${HOW[process.platform] ?? 'your package manager'}, then open a new terminal window.`);
@@ -49,9 +49,9 @@ export class Capture {
 		const kbit = (n) => `${Math.round(n / 1000)}k`;
 		const args = [
 			'-hide_banner', '-loglevel', 'error', ...this.inputs.shift(), '-an',
-			'-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:-1:-1,format=yuv420p`,
+			'-vf', `scale=${width}:${height}:force_original_aspect_ratio=decrease:out_range=tv,pad=${width}:${height}:-1:-1,format=yuv420p,setsar=1,setparams=range=unspecified:color_primaries=unknown:color_trc=unknown:colorspace=unknown`,
 			'-r', String(fps), '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-profile:v', 'baseline',
-			'-b:v', kbit(rate), '-maxrate', kbit(rate), '-bufsize', kbit(rate / 2), '-g', String(fps * 2), '-sc_threshold', '0',
+			'-b:v', kbit(rate), '-maxrate', kbit(rate), '-bufsize', kbit(rate / 4), '-g', String(fps), '-sc_threshold', '0', '-x264-params', 'sliced-threads=0:slices=1:threads=1',
 			'-bsf:v', 'h264_metadata=aud=insert', '-flush_packets', '1', '-f', 'h264', 'pipe:1'
 		];
 		const p = (this.process = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }));

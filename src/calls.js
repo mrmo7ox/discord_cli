@@ -1,4 +1,4 @@
-import { canView } from './api.js';
+import { canView, rights } from './api.js';
 
 const ROOMS = [2, 13];
 
@@ -49,8 +49,9 @@ export class Calls {
 		if (g.channels) {
 			this.dropServer(g.id);
 			for (const c of g.channels) {
-				if (!ROOMS.includes(c.type) || !(g.owner_id === me || (member && g.roles && canView(g, { ...member, user: { id: me } }, c)))) continue;
-				this.rooms.set(c.id, { name: c.name, guild: g.id });
+				const mine = { ...member, user: { id: me } };
+				if (!ROOMS.includes(c.type) || !(g.owner_id === me || (member && g.roles && canView(g, mine, c)))) continue;
+				this.rooms.set(c.id, { name: c.name, guild: g.id, rights: g.owner_id === me ? undefined : rights(g, mine, c) });
 			}
 		}
 		for (const s of g.voice_states ?? []) this.move(s, g.id);

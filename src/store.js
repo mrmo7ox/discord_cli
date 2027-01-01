@@ -37,6 +37,18 @@ export function load() {
 	}
 }
 
+export function note(what, data) {
+	const path = join(dir(), 'video.log');
+	try {
+		mkdirSync(dir(), { recursive: true, mode: 0o700 });
+		let old = '';
+		try {
+			old = readFileSync(path, 'utf8').slice(-50_000);
+		} catch {}
+		writeFileSync(path, `${old}${new Date().toISOString()} ${what} ${JSON.stringify(data)}\n`, { mode: 0o600 });
+	} catch {}
+}
+
 export function update(change) {
 	const config = load();
 	change(config);

@@ -444,7 +444,7 @@ export class Chat {
 		const items = this.channelRows(list, id);
 		this.rooms.set(id, { at: Date.now(), items });
 		for (const [room, x] of this.calls.rooms) if (x.guild === id) this.calls.rooms.delete(room);
-		for (const x of items) if (x.voice) this.calls.rooms.set(x.id, { name: x.label, guild: id });
+		for (const x of items) if (x.voice) this.calls.rooms.set(x.id, { name: x.label, guild: id, rights: x.rights });
 		if (this.server !== id) return;
 		this.fill('channels', items);
 		this.say(items.length ? '' : 'No channels you can see in this server.');
@@ -457,7 +457,7 @@ export class Chat {
 			list
 				.filter((c) => kinds[c.type] && (c.parent_id ?? null) === parent)
 				.sort(order)
-				.map((c) => ({ kind: kinds[c.type] === '=' ? 'forum' : 'channel', id: c.id, label: oneLine(c.name), mark: kinds[c.type], guild, voice: kinds[c.type] === '~' }));
+				.map((c) => ({ kind: kinds[c.type] === '=' ? 'forum' : 'channel', id: c.id, label: oneLine(c.name), mark: kinds[c.type], guild, voice: kinds[c.type] === '~', rights: c.rights }));
 		const groups = list.filter((c) => c.type === 4).sort((a, b) => a.position - b.position);
 		const known = new Set(groups.map((c) => c.id));
 		for (const c of list) if (c.parent_id && !known.has(c.parent_id)) c.parent_id = null;
@@ -577,7 +577,17 @@ export class Chat {
 		const line = this.news.find((n) => n.ring === id && n.on);
 		if (line) Object.assign(line, { on: false, text });
 	}
+	allowed(x, what) {
+		return (this.calls.rooms.get(x.id)?.rights ?? x.rights)?.[what] !== false;
+	}
+	async inside(x) {
+		if (this.call?.channel !== x.id) await this.joinCall(x);
+		const { call } = this;
+		while (call && call === this.call && call.state !== 'on') await new Promise((r) => setTimeout(r, 50));
+		return !!call && call === this.call;
+	}
 	async joinCall(x) {
+		if (!this.allowed(x, 'join')) throw new UserError("You aren't allowed to join this room.");
 		if (this.call?.channel === x.id) return this.callMenu(x);
 		await this.ready;
 		const ringing = this.ring?.id === x.id;
@@ -655,20 +665,29 @@ export class Chat {
 		this.overlay = { watch: true };
 		this.say('+ and - zoom, arrows move, Tab goes to the chat, Esc stops.');
 	}
-	watchActions(only) {
-		const { call } = this;
-		if (!call) return [];
-		return this.calls.people(call.channel).filter((s) => s.user_id !== this.me.id && (!only || s.user_id === only)).flatMap((s) => {
+	watchActions(only, x = this.call?.item) {
+		if (!x || !this.allowed(x, 'join')) return [];
+		const here = this.call?.channel === x.id;
+		const watch = (user, kind) => async () => (await this.inside(x)) && this.watch(user, kind);
+		const label = here ? 'Watch' : 'Join and watch';
+		return this.calls.people(x.id).filter((s) => s.user_id !== this.me.id && (!only || s.user_id === only)).flatMap((s) => {
 			const user = this.userOf(s.user_id);
 			return [
-				...(s.self_stream ? [{ label: `Watch the screen of ${nameOf(user)}`, run: () => this.watch(user, 'screen') }] : []),
-				...(s.self_video ? [{ label: `Watch the camera of ${nameOf(user)}`, run: () => this.watch(user, 'camera') }] : [])
+				...(s.self_stream ? [{ label: `${label} the screen of ${nameOf(user)}`, run: watch(user, 'screen') }] : []),
+				...(s.self_video ? [{ label: `${label} the camera of ${nameOf(user)}`, run: watch(user, 'camera') }] : [])
 			];
 		});
+	}
+	shareAction(x) {
+		const here = this.call?.channel === x.id;
+		if (here && this.call.share) return [{ label: 'Stop sharing your screen', run: () => this.toggleShare() }];
+		if (!this.allowed(x, 'share') || !(here || x.voice || this.calls.active(x.id))) return [];
+		return [{ label: here ? 'Share your screen' : 'Join and share your screen', run: async () => (await this.inside(x)) && this.toggleShare() }];
 	}
 	async toggleShare() {
 		const call = this.inMyCall();
 		if (call.share) return call.unshare();
+		if (!this.allowed(call.item, 'share')) throw new UserError("You aren't allowed to share your screen in this room.");
 		if (call.state !== 'on') throw new UserError('Wait until the call is connected.');
 		await checkFfmpeg();
 		const list = await screens();
@@ -747,14 +766,16 @@ export class Chat {
 				{ label: this.call.mute || this.call.deaf ? 'Turn the microphone on' : 'Mute the microphone', run: () => this.toggleMute() },
 				{ label: this.call.deaf ? 'Turn the sound on' : 'Deafen (no sound, no microphone)', run: () => this.toggleDeaf() },
 				...this.watchActions(),
-				{ label: this.call.share ? 'Stop sharing your screen' : 'Share your screen', run: () => this.toggleShare() },
+				...this.shareAction(x),
 				{ label: 'Sound: microphone, speakers, noise, push to talk', run: () => this.soundMenu() },
 				{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() },
 				{ label: 'Open the chat', run: () => this.choose(x) }
 			]);
 		if (!x || (x.guild && !x.voice)) return this.joinActive();
 		return this.openMenu(this.ring?.id === x.id ? this.ring.text : x.label, [
-			{ label: this.callLabel(x), run: () => this.joinCall(x) },
+			...(this.allowed(x, 'join') ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
+			...this.watchActions(null, x),
+			...this.shareAction(x),
 			...(this.ring?.id === x.id ? [{ label: 'Decline', danger: true, run: () => this.declineCall(x.id) }] : []),
 			{ label: 'Open the chat', run: () => this.choose(x) }
 		]);
@@ -897,7 +918,8 @@ export class Chat {
 		const calls = x.kind === 'channel' && (x.voice || !x.guild);
 		return [
 			open,
-			...(calls && this.call?.channel === x.id ? [{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() }] : calls ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
+			...(calls && this.call?.channel === x.id ? [{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() }] : calls && this.allowed(x, 'join') ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
+			...(calls ? [...this.watchActions(null, x), ...this.shareAction(x)] : []),
 			...(this.ring?.id === x.id ? [{ label: 'Decline', danger: true, run: () => this.declineCall(x.id) }] : []),
 			...(x.kind === 'channel' ? [{ label: 'Mark as read', run: () => this.readAll([x.id]) }, { label: 'Pinned messages', run: () => this.openPins(x) }] : []),
 			...(x.kind === 'channel' && x.guild && !x.voice && !x.thread ? [{ label: 'Threads', run: () => this.openThreads(x) }] : []),
@@ -968,7 +990,7 @@ export class Chat {
 		}
 		if (this.focus === 'side' && ['people', 'calls'].includes(this.sideTab)) {
 			const row = this.sideList()[this.peopleAt];
-			return row?.item ? this.callMenu(row.item) : this.personMenu(row?.user);
+			return row?.item ? this.callMenu(row.item) : this.personMenu(row?.user, row?.state);
 		}
 		const m = this.focus === 'messages' && this.messages.find((x) => x.id === this.picked);
 		if (m) return this.openMenu(`${nameOf(m.author)}: ${oneLine(content(m, this.names)).slice(0, 60)}`, this.messageActions(m));
@@ -1171,12 +1193,12 @@ export class Chat {
 		while (rows[i]?.title) i += i + step < 1 || i + step >= rows.length ? -step : step;
 		if (rows[i]) this.peopleAt = i;
 	}
-	personMenu(u) {
+	personMenu(u, state) {
 		if (!u) return this.say('Nothing to do here.');
 		if (u.id === this.me.id) return this.say('That is you.');
 		const inside = this.call && this.calls.people(this.call.channel).some((s) => s.user_id === u.id);
 		return this.openMenu(nameOf(u), [
-			...this.watchActions(u.id),
+			...this.watchActions(u.id, state ? this.chatOf(state.channel_id, state.guild_id) : undefined),
 			...(inside ? [{ label: `Volume: ${this.settings.volumes[u.id] ?? 100}%`, run: () => this.volumeMenu(u) }] : []),
 			{ label: `Write to ${nameOf(u)}`, run: () => this.choose({ kind: 'friend', id: u.id }) },
 			...this.personActions(u)
@@ -1598,6 +1620,7 @@ export class Chat {
 			this.focus = 'side';
 		} else if (x < this.listWidth) {
 			const i = this.top + y - 2;
+			if (y > 1 && this.rows[i]?.inside) return this.personMenu(this.userOf(this.rows[i].state.user_id), this.rows[i].state);
 			if (y < 2 || !this.rows[i] || this.rows[i].kind === 'heading') return;
 			this.level.index = i;
 			this.focus = 'list';
@@ -1769,7 +1792,9 @@ export class Chat {
 	callSign(x) {
 		if (x.kind !== 'channel') return ['', ''];
 		if (this.ring?.id === x.id) return ['unread', '  calling you'];
-		const n = this.calls.people(x.id).length;
+		const all = this.calls.people(x.id);
+		const n = all.length;
+		if (all.some((s) => s.self_stream)) return ['unread', x.voice ? `  ${n}, live` : `  in a call: ${n}, live`];
 		return n ? ['mine', x.voice ? `  ${n}` : `  in a call: ${n}`] : ['', ''];
 	}
 	dot(id) {

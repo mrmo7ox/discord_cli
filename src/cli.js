@@ -7,7 +7,7 @@ import { native } from './native.js';
 import { Sound } from './sound.js';
 import { oneLine } from './text.js';
 import { describe, parseHours, parseWait } from './schedule.js';
-import { dir, envToken, getToken, load, loadEnv, takeLock, update, updateServer } from './store.js';
+import { dir, envToken, getToken, load, loadEnv, note, takeLock, update, updateServer } from './store.js';
 
 const { UserError } = api;
 const HELP = `discord-cli: Discord in the terminal
@@ -207,7 +207,7 @@ async function open() {
 	for (;;) {
 		try {
 			if (!getToken()) await commands.login();
-			if ((await new Chat({ token: getToken(), settings: load().call, save: (call) => update((c) => void (c.call = call)) }).run()) === 'logout') commands.logout();
+			if ((await new Chat({ token: getToken(), settings: load().call, voice: { note }, save: (call) => update((c) => void (c.call = call)) }).run()) === 'logout') commands.logout();
 			return;
 		} catch (e) {
 			if (e.status !== 401) throw e;

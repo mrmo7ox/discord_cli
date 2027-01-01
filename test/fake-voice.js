@@ -44,7 +44,7 @@ function commitLength(b) {
 export class FakeVoice {
 	constructor({ dave = 1, mode = 'aead_aes256_gcm_rtpsize', channel, friend = '2' }) {
 		Object.assign(this, { dave, mode, channel, friend, seen: [], heard: [], plain: 0, key: randomBytes(32), seq: 0, rtp: 100, count: 0, step: 0, epoch: 0 });
-		Object.assign(this, { films: [], controls: [], shot: 500, drop: 0, kept: new Map() });
+		Object.assign(this, { films: [], controls: [], shot: 500, drop: 0, orders: new Set(), kept: new Map() });
 		this.frames = new Frames({ frame: (data, key) => this.films.push({ data: this.dave ? this.mls.decrypt('1', 1, data) : data, key }), lost: (seqs) => this.ask(205, seqs.flatMap((s) => [u16(s), u16(0)])), need() {} });
 		this.encoder = new OpusEncoder(48000, 2, 2048);
 		this.decoder = new OpusDecoder(48000, 2);
@@ -148,7 +148,18 @@ export class FakeVoice {
 		}
 		const type = m[1] & 127;
 		if (type === 101 || type === 102) {
-			let data = unseal(this.mode, this.key, m, 16).subarray(4);
+			const tagged = m[0] & 16;
+			let data = unseal(this.mode, this.key, m, tagged ? 16 : 12);
+			if (tagged) {
+				const size = m.readUInt16BE(14) * 4;
+				for (let i = 0; i < size && data[i]; i += (data[i] & 15) + 2)
+					if (data[i] >> 4 === 5) {
+						const order = data.readUInt16BE(i + 1);
+						if (this.orders.has(order)) return;
+						this.orders.add(order);
+					}
+				data = data.subarray(size);
+			}
 			let seq = m.readUInt16BE(2);
 			if (type === 101 && this.drop && !--this.drop) return;
 			if (type === 102) [seq, data, this.repaired] = [data.readUInt16BE(0), data.subarray(2), true];

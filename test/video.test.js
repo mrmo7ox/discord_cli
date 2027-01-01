@@ -6,6 +6,7 @@ import { Frames, join, nals, pack } from '../src/h264.js';
 import { native } from '../src/native.js';
 import { Sound } from '../src/sound.js';
 import { Capture, Screen } from '../src/video.js';
+import { Voice } from '../src/voice.js';
 import { FakeVoice, shot, tone } from './fake-voice.js';
 
 process.env.DISCORD_GATEWAY_URL = 'ws://127.0.0.1:1/';
@@ -117,6 +118,12 @@ test('shares the screen, repeats lost packets, and stops with the call', async (
 	await until(() => side.films.length === 3, 'the friend sees three pictures');
 	assert.deepEqual(side.films.map((f) => f.data), pictures);
 	assert.ok(side.repaired);
+	const report = call.share.stream.voice.report();
+	assert.deepEqual([report.sent, report.waiting, report.secured, report.repeated], [3, 1, true, 1]);
+	const sender = call.share.stream.voice;
+	const [seq] = [...sender.sent.keys()].slice(-1);
+	for (let i = 0; i < 500; i++) sender.repeat(seq);
+	assert.equal(sender.report().repeated, 2, 'the same packet is not sent again and again');
 	call.event('STREAM_UPDATE', { stream_key: key, viewer_ids: ['2', '1'] });
 	assert.equal(call.share.stream.viewers, 1);
 	call.end();
@@ -182,6 +189,65 @@ test('a shared picture arrives as blocks in the terminal, also zoomed', { skip: 
 	await until(() => colours()[0][2] > 180, 'zoomed to the right side', 8000);
 	capture.stop();
 	stop();
+});
+
+test("the video header has nothing a viewer's app would change", { skip: !ffmpeg && 'ffmpeg is not installed' }, async () => {
+	const first = (input) =>
+		new Promise((done, fail) => {
+			const c = new Capture({ inputs: [['-f', 'lavfi', '-i', input]], failed: fail, frame: (f) => (c.stop(), done(nals(f))) });
+			c.start();
+		});
+	const [plain, tagged] = await Promise.all([first('color=red:size=1920x1080:rate=30'), first('color=red:size=1920x1080:rate=30,format=bgra,setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr,setsar=1')]);
+	const header = (list) => list.find((n) => (n[0] & 31) === 7).toString('hex');
+	assert.equal(header(tagged), header(plain));
+	assert.equal(tagged.filter((n) => (n[0] & 31) === 5).length, 1, 'one slice per picture');
+});
+
+test('video packets carry a rising counter, and another form is tried when the server refuses them', () => {
+	const make = () => {
+		const v = new Voice({ endpoint: 'x.discord.media:443', token: 't', server: '1', channel: '1', user: '1', session: 's', lib: {}, on() {} });
+		Object.assign(v, { ready: true, from: Date.now(), mine: { ssrc: 8, rtx: 9 }, out: [] });
+		v.seal = (h, d) => Buffer.concat([h, d]);
+		v.toServer = (b) => v.out.push(b);
+		return v;
+	};
+	const picture = Buffer.concat([Buffer.from([0, 0, 0, 1, 0x65]), Buffer.alloc(5000, 7)]);
+	const flush = (v) => {
+		clearTimeout(v.pacing);
+		while (v.line.length || v.repeats.length) {
+			v.paced = 0;
+			v.credit = v.spare = 24;
+			v.pace();
+			clearTimeout(v.pacing);
+		}
+		v.pacing = null;
+	};
+	const v = make();
+	v.film(picture);
+	flush(v);
+	v.repeat([...v.sent.keys()][0]);
+	flush(v);
+	const tags = (b) => {
+		const out = {};
+		const end = 16 + b.readUInt16BE(14) * 4;
+		for (let i = 16; i < end && b[i]; i += (b[i] & 15) + 2) out[b[i] >> 4] = b.subarray(i + 1, i + 2 + (b[i] & 15));
+		return out;
+	};
+	assert.ok(v.out.length > 5);
+	assert.deepEqual(v.out.map((b) => tags(b)[5].readUInt16BE()), v.out.map((_, i) => i + 1));
+	assert.equal(tags(v.out[0])[11].toString(), '100');
+	assert.equal(tags(v.out.at(-1))[12].toString(), '100');
+	const seen = [];
+	for (let round = 0; round < 8; round++) {
+		seen.push(v.report().way);
+		for (let i = 0; i < 20; i++) v.film(picture);
+		flush(v);
+		const bare = !(v.out.at(-1)[0] & 16);
+		if (!bare) for (const seq of [...v.sent.keys()].slice(-90)) v.repeat(seq);
+		v.judge();
+	}
+	assert.deepEqual(seen.slice(0, 6), ['full', 'order and delay', 'small', 'delay', 'bare', 'bare']);
+	v.stop();
 });
 
 test('sound: volume per person, hold to talk, noise removal', () => {

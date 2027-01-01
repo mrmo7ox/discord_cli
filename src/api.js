@@ -116,24 +116,28 @@ export const ring = (token, channel) => request(token, `/channels/${channel}/cal
 export const stopRinging = (token, channel) => request(token, `/channels/${channel}/call/stop-ringing`, { body: {} });
 export const openDirect = (token, user) => request(token, '/users/@me/channels', { body: { recipients: [user] } });
 
+export const STREAM = 1n << 9n;
+export const CONNECT = 1n << 20n;
 const VIEW = 1n << 10n;
 const ADMIN = 1n << 3n;
 
-export function canView(guild, member, channel) {
+export function can(guild, member, channel, what) {
 	if (guild.owner_id === member.user.id) return true;
 	const mine = new Set([guild.id, ...member.roles]);
-	let can = guild.roles.filter((r) => mine.has(r.id)).reduce((p, r) => p | BigInt(r.permissions), 0n);
-	if (can & ADMIN) return true;
+	let have = guild.roles.filter((r) => mine.has(r.id)).reduce((p, r) => p | BigInt(r.permissions), 0n);
+	if (have & ADMIN) return true;
 	const apply = (list) => {
 		const all = (k) => list.reduce((p, o) => p | BigInt(o[k]), 0n);
-		can = (can & ~all('deny')) | all('allow');
+		have = (have & ~all('deny')) | all('allow');
 	};
 	const rules = channel.permission_overwrites ?? [];
 	apply(rules.filter((o) => o.id === guild.id));
 	apply(rules.filter((o) => o.id !== guild.id && mine.has(o.id)));
 	apply(rules.filter((o) => o.id === member.user.id));
-	return !!(can & VIEW);
+	return (have & what) === what;
 }
+export const canView = (guild, member, channel) => can(guild, member, channel, VIEW);
+export const rights = (guild, member, channel) => ({ join: can(guild, member, channel, CONNECT), share: can(guild, member, channel, CONNECT | STREAM) });
 
 export async function allChannels(token, guildId, myId) {
 	const [list, guild, member] = await Promise.all([
@@ -141,7 +145,9 @@ export async function allChannels(token, guildId, myId) {
 		request(token, `/guilds/${guildId}`).catch(() => null),
 		request(token, `/guilds/${guildId}/members/${myId}`).catch(() => null)
 	]);
-	return guild?.roles && member?.roles ? list.filter((c) => canView(guild, { ...member, user: { id: myId } }, c)) : list;
+	if (!guild?.roles || !member?.roles) return list;
+	const me = { ...member, user: { id: myId } };
+	return list.filter((c) => canView(guild, me, c)).map((c) => ({ ...c, rights: rights(guild, me, c) }));
 }
 
 export const messages = (token, channel, { before, after, around } = {}) =>
