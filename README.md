@@ -26,6 +26,8 @@ Click things, or use the keys. Right-click (or F6) shows what you can do with a 
 /friend name      add a friend
 /call             call this friend or group, or join if a call is already on
 /join             join the call that's going on
+/mute  /deafen    microphone or sound on and off
+/hangup           leave the call
 ```
 
 It can also bump servers on DISBOARD: `discord-cli add`, then `discord-cli start`.
@@ -34,7 +36,9 @@ It can also bump servers on DISBOARD: `discord-cli add`, then `discord-cli start
 
 This uses your own account token, which is against Discord's rules. They can ban you for it. Never share your token or your `.env`.
 
-When someone calls, it rings in the terminal and you can answer or decline. The talking itself happens in the browser, there's no sound in the terminal yet. Same for threads and forums.
+Calls work right in the terminal, with Discord's encryption. Use headphones, there's no echo removal. `discord-cli sound` shows which microphone and speakers it will use. On Linux you need `libasound2` and `libpulse0`.
+
+Cameras, screen sharing, threads and forums aren't in yet.
 
 ## Build
 

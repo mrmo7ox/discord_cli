@@ -1,6 +1,6 @@
 {
   "name": "discord-cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Discord in your terminal",
   "type": "module",
@@ -17,6 +17,14 @@
   },
   "author": "mrmo7ox",
   "repository": "github:mrmo7ox/discord_cli",
+  "dependencies": {
+    "@snazzah/davey": "^0.2.3",
+    "audify": "^1.10.1"
+  },
+  "overrides": {
+    "cmake-js": "^8.0.0",
+    "tar": "^8.2.4"
+  },
   "devDependencies": {
     "esbuild": "^0.28.2",
     "postject": "^1.0.0-alpha.6"

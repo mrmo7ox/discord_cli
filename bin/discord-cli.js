@@ -4,7 +4,7 @@ import { main } from '../src/cli.js';
 
 const args = process.argv.slice(2);
 
-main(args).catch((e) => {
+main(args).then(() => setTimeout(() => process.exit(), 500).unref(), (e) => {
 	console.error(e.name === 'UserError' ? e.message : e);
 	process.exitCode = 1;
 	if (!isSea() || args.length || !process.stdin.isTTY) return;

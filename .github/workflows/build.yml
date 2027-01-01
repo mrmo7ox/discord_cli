@@ -29,10 +29,13 @@ jobs:
         with:
           node-version: ${{ matrix.node || 24 }}
           cache: npm
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2t64 libpulse0
       - run: npm ci
       - run: npm test
       - run: npm run build
       - run: ./dist/discord-cli help
+      - run: ./dist/discord-cli sound
       - run: |
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then 7z a discord-cli-${{ matrix.name }}.zip discord-cli.exe; else tar czf discord-cli-${{ matrix.name }}.tar.gz discord-cli; fi

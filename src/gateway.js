@@ -23,6 +23,12 @@ export class Gateway {
 		if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ op, d }));
 	}
 
+	voice(guild, channel, mute, deaf) {
+		const d = { guild_id: guild, channel_id: channel, self_mute: mute, self_deaf: deaf, self_video: false };
+		this.owed = this.ws?.readyState === WebSocket.OPEN ? null : d;
+		this.send(4, d);
+	}
+
 	receive({ op, d, s, t }) {
 		if (s != null) this.seq = s;
 		if (op === 10) {
@@ -47,7 +53,9 @@ export class Gateway {
 				this.session = d.session_id;
 				this.resumeUrl = d.resume_gateway_url;
 			}
+			if (t === 'RESUMED' && this.owed) this.send(4, this.owed);
 			if (t === 'READY' || t === 'RESUMED') {
+				this.owed = null;
 				this.wait = this.firstWait;
 				this.on('STATUS', 'live');
 				if (this.guild) this.subscribe(this.guild);

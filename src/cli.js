@@ -3,6 +3,9 @@ import { parseArgs } from 'node:util';
 import * as api from './api.js';
 import { bumpNow, run } from './bump.js';
 import { Chat } from './chat.js';
+import { native } from './native.js';
+import { Sound } from './sound.js';
+import { oneLine } from './text.js';
 import { describe, parseHours, parseWait } from './schedule.js';
 import { dir, envToken, getToken, load, loadEnv, takeLock, update, updateServer } from './store.js';
 
@@ -21,6 +24,7 @@ Bump servers on DISBOARD:
   discord-cli resume [name]   start again
   discord-cli remove [name]   take a server off the list
   discord-cli logout          delete the saved token
+  discord-cli sound           check the microphone and speakers
 
 Without questions: discord-cli add --server ID --channel ID --wait 2:00-2:30 --hours all`;
 
@@ -101,6 +105,16 @@ async function pick(name) {
 }
 
 const commands = {
+	sound() {
+		const sound = new Sound(native(), () => {});
+		for (const [kind, name] of [['in', 'Microphone'], ['out', 'Speakers']]) {
+			let found = 'not found';
+			try {
+				found = oneLine(sound.device(kind).name);
+			} catch {}
+			console.log(`${name.padEnd(12)}${found}`);
+		}
+	},
 	async login() {
 		if (envToken()) throw new UserError('The token in the .env file is used. Remove it there to log in here.');
 		console.log("Automating a personal account is against Discord's rules, and Discord can ban the account.");

@@ -112,6 +112,7 @@ export const pin = (token, channel, id, on) => request(token, `/channels/${chann
 export const markAllRead = (token, list) =>
 	request(token, '/read-states/ack-bulk', { body: { read_states: list.map(([channel_id, message_id]) => ({ channel_id, message_id, read_state_type: 0 })) } });
 export const mentions = (token) => request(token, '/users/@me/mentions?limit=25&roles=true&everyone=false');
+export const ring = (token, channel) => request(token, `/channels/${channel}/call/ring`, { body: { recipients: null } });
 export const stopRinging = (token, channel) => request(token, `/channels/${channel}/call/stop-ringing`, { body: {} });
 export const openDirect = (token, user) => request(token, '/users/@me/channels', { body: { recipients: [user] } });
 

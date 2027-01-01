@@ -7,6 +7,7 @@ import { emitKeypressEvents } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import * as api from './api.js';
+import { Call } from './call.js';
 import { Calls, signs } from './calls.js';
 import { Gateway } from './gateway.js';
 import { fit, Pictures } from './picture.js';
@@ -68,9 +69,12 @@ const KEYS = [
 	['/file PATH', 'send a file'],
 	['/gif WORDS', 'send a GIF'],
 	['/join LINK', 'server invite'],
-	['/friend NAME', 'add a friend'],
-	['/call', 'call, or join the call'],
+	['/friend WHO', 'add a friend'],
+	['/call', 'call or join'],
 	['/join', 'join the active call'],
+	['/mute', 'microphone on or off'],
+	['/deafen', 'sound on or off'],
+	['/hangup', 'leave the call'],
 	['/help', 'this list'],
 	['/logout', 'delete the token'],
 	['/quit', 'quit'],
@@ -93,8 +97,8 @@ export function openUrl(address) {
 }
 
 export class Chat {
-	constructor({ token, input = process.stdin, output = process.stdout, open = openUrl, gateway = {}, pictures = {} }) {
-		Object.assign(this, { token, input, output, open });
+	constructor({ token, input = process.stdin, output = process.stdout, open = openUrl, gateway = {}, pictures = {}, voice = {} }) {
+		Object.assign(this, { token, input, output, open, voice, call: null });
 		this.gateway = new Gateway(token, (type, data) => this.event(type, data), gateway);
 		this.pictures = new Pictures(() => this.drawSoon(), { deep: (output.getColorDepth?.() ?? 24) >= 24, ...pictures });
 		this.me = { id: '' };
@@ -182,6 +186,7 @@ export class Chat {
 			clearTimeout(this.later);
 			clearInterval(this.bell);
 			clearTimeout(this.nextFrame);
+			this.call?.end();
 			this.gateway.stop();
 			input.off('data', read);
 			output.off('resize', resize);
@@ -410,6 +415,7 @@ export class Chat {
 		return { item, who: who?.username ? nameOf(who) : item.label };
 	}
 	callEvent(type, d) {
+		this.call?.event(type, d);
 		if (type === 'READY' && !this.me.id && d.user) this.me = { ...d.user, name: nameOf(d.user) };
 		if (!this.calls.event(type, d, this.me.id)) return;
 		this.callsMoved = true;
@@ -456,14 +462,59 @@ export class Chat {
 		const line = this.news.find((n) => n.ring === id && n.on);
 		if (line) Object.assign(line, { on: false, text });
 	}
-	joinCall(x) {
-		this.open(this.linkOf(x));
+	async joinCall(x) {
+		if (this.call?.channel === x.id) return this.callMenu(x);
+		await this.ready;
 		const ringing = this.ring?.id === x.id;
+		const ringThem = !x.guild && !this.calls.active(x.id);
+		const call = new Call({ item: x, me: this.me.id, gateway: this.gateway, on: (type, data) => this.safely(() => this.callChanged(call, type, data, ringThem)), ...this.voice });
+		this.call?.end('', false);
+		this.call = call;
+		clearInterval(this.clock);
+		this.clock = setInterval(() => this.drawSoon(), 1000);
 		if (ringing) {
 			this.markRing(x.id, 'called');
 			this.hush(x.id);
 		}
-		this.say(ringing ? 'Opened in the browser. Accept the call there.' : x.voice || this.calls.active(x.id) ? 'Opened in the browser. Press Join there.' : 'Opened in the browser. Press the phone button there.');
+		this.say('');
+		call.start();
+	}
+	async callChanged(call, type, data, ringThem) {
+		if (call !== this.call) return;
+		if (type === 'moved') call.item = this.chatOf(data, call.guild);
+		else if (type === 'joined' && ringThem) {
+			try {
+				await api.ring(this.token, call.channel);
+			} catch {
+				await new Promise((r) => setTimeout(r, 1000));
+				if (call === this.call) await api.ring(this.token, call.channel);
+			}
+		} else if (type === 'on' && call.state === 'on') {
+			const { problems } = call;
+			this.say(problems.length ? `You're in the call, but ${problems.join(' and ')}.` : "You're in the call. F9 mutes or leaves.", problems.length ? 'bad' : 'dim');
+		} else if (type === 'ended') {
+			this.call = null;
+			clearInterval(this.clock);
+			this.say(data || 'You left the call.', data ? 'warn' : 'dim');
+		}
+	}
+	inMyCall() {
+		if (!this.call) throw new UserError("You're not in a call.");
+		return this.call;
+	}
+	toggleMute() {
+		const call = this.inMyCall();
+		if (call.deaf) call.set({ mute: false, deaf: false });
+		else call.set({ mute: !call.mute });
+		this.say(call.mute ? 'Microphone off.' : 'Microphone on.');
+	}
+	toggleDeaf() {
+		const call = this.inMyCall();
+		call.set({ deaf: !call.deaf });
+		this.say(call.deaf ? "Sound and microphone off. They can't hear you either." : 'Sound on.');
+	}
+	speaks(s) {
+		return !!this.call && this.call.channel === s.channel_id && this.call.isSpeaking(s.user_id);
 	}
 	async declineCall(id) {
 		await api.stopRinging(this.token, id);
@@ -472,13 +523,14 @@ export class Chat {
 		this.say('Call declined.');
 	}
 	callLabel(x) {
-		if (this.ring?.id === x.id) return 'Answer in the browser';
-		if (x.voice) return 'Join the voice room in the browser';
-		return this.calls.active(x.id) ? 'Join the call in the browser' : 'Call in the browser';
+		if (this.ring?.id === x.id) return 'Answer';
+		if (x.voice) return 'Join the voice room';
+		return this.calls.active(x.id) ? 'Join the call' : 'Call';
 	}
 	joinActive() {
 		const here = this.channel;
 		if (this.ring) return this.joinCall(this.ring.item);
+		if (this.call) return this.callMenu(this.call.item);
 		if (here && this.calls.active(here.id)) return this.joinCall(here);
 		const all = this.callRows().flatMap((r) => (r.item ? [r.item] : []));
 		const near = all.filter((x) => !x.guild || x.guild === (here?.guild ?? this.server));
@@ -488,6 +540,13 @@ export class Chat {
 		return this.openMenu('Which call do you want to join?', list.map((x) => ({ label: `${x.mark} ${x.label}  (${this.calls.people(x.id).length})`, run: () => this.joinCall(x) })));
 	}
 	callMenu(x) {
+		if (this.call && this.call.channel === x?.id)
+			return this.openMenu(`In call: ${x.label}`, [
+				{ label: this.call.mute || this.call.deaf ? 'Turn the microphone on' : 'Mute the microphone', run: () => this.toggleMute() },
+				{ label: this.call.deaf ? 'Turn the sound on' : 'Deafen (no sound, no microphone)', run: () => this.toggleDeaf() },
+				{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() },
+				{ label: 'Open the chat', run: () => this.choose(x) }
+			]);
 		if (!x || (x.guild && !x.voice)) return this.joinActive();
 		return this.openMenu(this.ring?.id === x.id ? this.ring.text : x.label, [
 			{ label: this.callLabel(x), run: () => this.joinCall(x) },
@@ -632,10 +691,10 @@ export class Chat {
 		const calls = x.kind === 'channel' && (x.voice || !x.guild);
 		return [
 			open,
-			...(calls ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
+			...(calls && this.call?.channel === x.id ? [{ label: 'Leave the call', danger: true, run: () => this.inMyCall().end() }] : calls ? [{ label: this.callLabel(x), run: () => this.joinCall(x) }] : []),
 			...(this.ring?.id === x.id ? [{ label: 'Decline', danger: true, run: () => this.declineCall(x.id) }] : []),
 			...(x.kind === 'channel' ? [{ label: 'Mark as read', run: () => this.readAll([x.id]) }] : []),
-			...(calls ? [] : [{ label: 'Open in the browser', run: () => this.open(link) }]),
+			{ label: 'Open in the browser', run: () => this.open(link) },
 			{ label: 'Copy link', run: () => this.copy(link, 'Link') },
 			...(x.guild ? [{ label: 'Make an invite (7 days) and copy it', run: async () => this.copy(await api.invite(this.token, x.id), 'Invite') }] : []),
 			...last,
@@ -727,7 +786,7 @@ export class Chat {
 		for (const m of list) this.put(m);
 		this.all = list.length < 50;
 		this.seen();
-		this.say(c.voice ? 'Voice room: this is its text chat. F9 joins it in the browser.' : '');
+		this.say(c.voice ? 'Voice room: this is its text chat. F9 joins it to talk.' : '');
 	}
 
 	put(m) {
@@ -1001,6 +1060,9 @@ export class Chat {
 			this.loadDirect().catch(() => {});
 			return this.say(`Friend request sent to ${who}.`);
 		}
+		if (name === 'mute') return this.toggleMute();
+		if (name === 'deafen') return this.toggleDeaf();
+		if (name === 'hangup') return this.inMyCall().end();
 		if (name === 'voice' || name === 'call') {
 			const x = this.channel;
 			if (this.ring && this.ring.id !== x?.id) return this.callMenu(this.ring.item);
@@ -1045,7 +1107,7 @@ export class Chat {
 		if (this.overlay?.menu) return this.menuKey(k);
 		if (this.overlay) return this.closeOverlay();
 		if (k.name === 'f6') return this.actions();
-		if (k.name === 'f9') return this.callMenu(this.channel);
+		if (k.name === 'f9') return this.callMenu(this.call?.item ?? this.channel);
 		const f = ['f1', 'f2', 'f3'].indexOf(k.name);
 		if (f >= 0) return this.show(TABS[f][0]);
 		const side = { f4: 'keys', f5: 'news', f7: 'people', f8: 'calls' }[k.name];
@@ -1185,6 +1247,8 @@ export class Chat {
 			if (x >= 10 && x < 19) return this.declineCall(this.ring.id);
 			return;
 		}
+		const spot = this.call && button === 0 && y === this.size.rows - 3 && this.spots.find((s) => x >= s.from && x < s.to);
+		if (spot) return spot.run();
 		const { menu } = this.overlay ?? {};
 		const inChat = x >= this.listWidth && !(this.sideWidth && x >= this.size.cols - SIDE);
 		if (menu && button === 0 && inChat && y > 2 && menu.items[y - 3 + menu.top]) return this.runAction(menu.items[y - 3 + menu.top]);
@@ -1368,7 +1432,7 @@ export class Chat {
 		for (let r = 0; r < room; r++) {
 			const x = items[top + r];
 			if (!x) out.push(!items.length && !r ? [['dim', this.tab === 'channels' ? ' Choose a server first.' : ' Nothing here yet.']] : []);
-			else if (x.inside) out.push([['dim', `    ${x.label}`]]);
+			else if (x.inside) out.push([[this.speaks(x.state) ? 'mine' : 'dim', `    ${x.label}`]]);
 			else if (x.kind === 'heading') out.push([['dim', ` ${x.label}`]]);
 			else {
 				const isNew = fresh(x);
@@ -1424,7 +1488,7 @@ export class Chat {
 				this.sideRows[r] = top + r;
 				const chosen = this.focus === 'side' && top + r === this.peopleAt ? 'pick' : '';
 				if (x.item) return [[chosen || 'bold', ` ${x.item.mark} ${x.item.label}`], this.ring?.id === x.item.id ? ['unread', '  calling you'] : ['', '']];
-				if (x.state) return [['', '   '], this.dot(x.user.id) ?? ['', ' '], [chosen, ` ${nameOf(x.user)}${x.user.id === this.me.id ? ' (you)' : ''}`], ['dim', `  ${signs(x.state)}`]];
+				if (x.state) return [['', '   '], this.dot(x.user.id) ?? ['', ' '], [chosen || (this.speaks(x.state) ? 'mine' : ''), ` ${nameOf(x.user)}${x.user.id === this.me.id ? ' (you)' : ''}`], ['dim', `  ${signs(x.state)}`]];
 				return [['', ' '], this.dot(x.user.id) ?? ['', ' '], [chosen, ` ${nameOf(x.user)}`]];
 			});
 		}
@@ -1476,6 +1540,23 @@ export class Chat {
 		});
 	}
 
+	callBar() {
+		const { call } = this;
+		const off = call.mute || call.deaf;
+		this.spots = [];
+		const line = [['', ' ']];
+		let at = 1;
+		for (const [style, name, run] of [['pick', off ? ' Unmute ' : ' Mute ', () => this.toggleMute()], ['bad', ' Leave ', () => call.end()]]) {
+			this.spots.push({ from: at, to: at + name.length, run });
+			line.push([style, name], ['', ' ']);
+			at += name.length + 1;
+		}
+		if (call.state !== 'on') return [...line, ['warn', ` Joining ${call.item.label}...`]];
+		const s = Math.floor((Date.now() - call.since) / 1000);
+		const time = `${s >= 3600 ? `${Math.floor(s / 3600)}:` : ''}${String(Math.floor(s / 60) % 60).padStart(s >= 3600 ? 2 : 1, '0')}:${String(s % 60).padStart(2, '0')}`;
+		const mic = call.deaf ? ['bad', '  sound off'] : call.mute ? ['bad', '  mic off'] : [call.isSpeaking(this.me.id) ? 'mine' : 'dim', '  mic on'];
+		return [...line, mic, ['bold', `  ${call.item.label}`], ['dim', `  ${time}`]];
+	}
 	writing(max) {
 		const show = (g) => (g === '\n' ? '\u21b5' : g);
 		let start = this.cursor;
@@ -1508,7 +1589,7 @@ export class Chat {
 		});
 		for (const [id, t] of this.typing) if (t.until < Date.now()) this.typing.delete(id);
 		const typing = this.typing.size ? `${[...this.typing.values()].map((t) => t.name).join(', ')} is typing...` : '';
-		out.push(paint([['dim', '-'.repeat(cols)]], cols));
+		out.push(paint(this.call ? this.callBar() : [['dim', '-'.repeat(cols)]], cols));
 		const { ring } = this;
 		out.push(paint(ring ? [['', ' '], ['pick', ' Answer '], ['', ' '], ['bad', ' Decline '], ['unread', `  ${ring.text}`], this.note?.style === 'bad' ? ['bad', `  ${this.note.text}`] : ['dim', '  (F9)']] : [[this.note?.style ?? 'dim', ` ${this.note?.text || typing}`]], cols - 1));
 		const label = ` ${this.mode ? `${this.mode.label} (Esc cancels)` : this.sending ? 'Sending' : 'Write'}> `;

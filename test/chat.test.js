@@ -9,6 +9,7 @@ import { after, before, test } from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { canView } from '../src/api.js';
 import { Chat, openUrl } from '../src/chat.js';
+import { FakeVoice } from './fake-voice.js';
 import { blocks, decodePng, download, fit, gifFrames } from '../src/picture.js';
 import { clean, media, paint, width, wrap } from '../src/text.js';
 
@@ -21,6 +22,15 @@ const store = { [T]: [], [DM]: [] };
 const make = (channel_id, author, content, more = {}) => ({ id: id((next += 1)), channel_id, author, content, type: 0, mentions: [], ...more });
 for (let i = 0; i < 70; i++) store[T].push(make(T, SAM, `old ${i}`));
 
+let sound;
+const asked = () => identified.filter((o) => o.op === 4).map((o) => o.d);
+const here = (channel_id, more = {}) => emit('VOICE_STATE_UPDATE', { user_id: '1', channel_id, session_id: 'abc', ...more });
+const hangUp = async () => {
+	chat.focus = 'write';
+	press('\x15/hangup\r');
+	await until(() => !chat.call, 'left the call');
+	await until(() => asked().at(-1).channel_id === null, 'told Discord');
+};
 const loads = [];
 const REN = { id: '61', username: 'ren' };
 const READY = {
@@ -136,7 +146,7 @@ before(async () => {
 	input = new PassThrough();
 	output = Object.assign(new PassThrough(), { columns: 100, rows: 30 });
 	output.resume();
-	chat = new Chat({ token: 'SECRET', input, output, open: (u) => opened.push(u), gateway: { firstWait: 20 }, pictures: { get: async (url) => (loads.push(url), url.includes('bad') ? Buffer.from('no') : url.includes('AAAAM') ? GIF : PNG) } });
+	chat = new Chat({ token: 'SECRET', input, output, open: (u) => opened.push(u), voice: { makeSound: () => (sound = { start: () => [], stop: () => (sound.stopped = true), hear() {} }) }, gateway: { firstWait: 20 }, pictures: { get: async (url) => (loads.push(url), url.includes('bad') ? Buffer.from('no') : url.includes('AAAAM') ? GIF : PNG) } });
 	done = chat.run();
 	await sees('My Server');
 });
@@ -234,7 +244,8 @@ test('sends files and GIFs, opens invites', async () => {
 	press('\r');
 	await sees('https://tenor.com/view/cat-1');
 	press('/voice\r');
-	await until(() => opened.at(-1) === `https://discord.com/channels/${G}/${V}`, 'joins the only busy room');
+	await until(() => asked().at(-1)?.channel_id === V, 'joins the only busy room');
+	await hangUp();
 	press('/join discord.gg/abc\r');
 	await until(() => opened.at(-1) === 'https://discord.gg/abc', 'invite');
 	press('/join https://evil.example/x\r');
@@ -369,7 +380,7 @@ test('shows shortcuts and news at the right end', async () => {
 	Object.assign(output, { columns: 140, rows: 30 });
 	assert.match(screen().split('\n')[0], /\*?News $/);
 	assert.match(screen(), /EVERYWHERE[\s\S]*Shift\+drag +select text/);
-	input.write('\x1b[<65;130;10M'.repeat(8));
+	input.write('\x1b[<65;130;10M'.repeat(14));
 	await until(() => screen().includes('/logout') && screen().includes('something new'), 'keys scrolled');
 	click(138, 1);
 	await until(() => chat.sideTab === 'news' && chat.focus === 'side', 'news');
@@ -471,9 +482,11 @@ test('shows who is in voice rooms, in the server and in the calls tab', async ()
 	assert.match(screen(), /MY SERVER[\s\S]*~ room[\s\S]*ren  muted[\s\S]*Sam  live/);
 	assert.ok(!screen().includes('staff room') && !screen().includes('ghost'));
 	click(112, rowOf('MY SERVER') + 1);
-	await sees('Join the voice room in the browser');
+	await sees('Join the voice room');
 	press('\r');
-	await until(() => opened.at(-1) === `https://discord.com/channels/${G}/${V}`, 'room opened');
+	await until(() => asked().at(-1).channel_id === V && asked().at(-1).guild_id === G, 'room joined');
+	await sees('Joining room');
+	await hangUp();
 	await chat.openChannel(chat.rooms.get(G).items.find((x) => x.id === V));
 	assert.match(screen().split('\n')[0], /room  in call: ren, Sam/);
 	for (const user_id of ['2', '61']) emit('VOICE_STATE_UPDATE', { guild_id: G, channel_id: null, user_id });
@@ -489,16 +502,17 @@ test('shows who is in voice rooms, in the server and in the calls tab', async ()
 	await sees('Which call do you want to join?');
 	assert.match(screen(), /@ Sam +\(1\)[\s\S]*~ room +\(1\)/);
 	press('\r');
-	await until(() => opened.at(-1) === `https://discord.com/channels/@me/${DM}`, 'picked');
+	await until(() => asked().at(-1).channel_id === DM, 'picked');
+	await hangUp();
 	emit('CALL_DELETE', { channel_id: DM });
 	await until(() => !chat.calls.active(DM), 'one left');
-	const count = opened.length;
 	press('/join\r');
-	await until(() => opened.length > count && opened.at(-1).endsWith(`${G}/${V}`), 'joined the one left');
+	await until(() => asked().at(-1).channel_id === V, 'joined the one left');
+	await hangUp();
 	emit('VOICE_STATE_UPDATE', { guild_id: G, channel_id: null, user_id: '2' });
 	await until(() => !chat.calls.active(V), 'empty');
 });
-test('rings, answers in the browser and declines', async () => {
+test('rings, answers, declines, calls, mutes and hangs up', async () => {
 	const ring = (channel_id = DM) => emit('CALL_CREATE', { channel_id, ringing: ['1'], voice_states: [{ user_id: '2' }] });
 	const stop = `/channels/${DM}/call/stop-ringing`;
 	let bells = 0;
@@ -507,12 +521,12 @@ test('rings, answers in the browser and declines', async () => {
 	ring();
 	await sees('Answer   Decline   Sam is calling');
 	await sees('CALLING YOU');
-	const was = opened.length;
+	const was = asked().length;
 	press('\x1b[20~');
-	await sees('Answer in the browser');
+	await sees('Open the chat');
 	press('\x1b');
 	await until(() => !chat.overlay, 'closed');
-	assert.equal(opened.length, was);
+	assert.equal(asked().length, was);
 	await until(() => bells >= 1, 'bell');
 	click(13, 29);
 	await until(() => did('POST', stop) && !chat.ring, 'declined');
@@ -525,10 +539,13 @@ test('rings, answers in the browser and declines', async () => {
 	ring();
 	await sees('Sam is calling');
 	click(3, 29);
-	await until(() => opened.at(-1) === `https://discord.com/channels/@me/${DM}` && !chat.ring, 'answered');
+	await until(() => asked().at(-1).channel_id === DM && asked().at(-1).guild_id === null && !chat.ring, 'answered');
 	emit('CALL_UPDATE', { channel_id: DM, ringing: [] });
-	emit('VOICE_STATE_UPDATE', { channel_id: DM, user_id: '1' });
+	here(DM);
 	await until(() => /in a call: 2[\s\S]*me \(you\)/.test(screen()), 'me in the call');
+	assert.ok(!did('POST', `/channels/${DM}/call/ring`), 'answering does not ring back');
+	here(null);
+	await sees('You were disconnected');
 	emit('CALL_DELETE', { channel_id: DM });
 	await until(() => !screen().includes('in a call:'), 'over again');
 	assert.equal(chat.news[0].text, 'called');
@@ -537,9 +554,34 @@ test('rings, answers in the browser and declines', async () => {
 	assert.ok(!chat.ring);
 	emit('CALL_DELETE', { channel_id: DM });
 	await chat.openChannel(chat.tabs.direct.items.find((x) => x.id === DM));
-	const count = opened.length;
 	press('/call\r');
-	await until(() => opened.length > count && opened.at(-1).endsWith(`@me/${DM}`), 'call started');
+	await until(() => asked().at(-1).channel_id === DM, 'call started');
+	const voice = new FakeVoice({ channel: DM });
+	await voice.start();
+	here(DM);
+	emit('VOICE_SERVER_UPDATE', { channel_id: DM, endpoint: voice.endpoint, token: 'T' });
+	await until(() => did('POST', `/channels/${DM}/call/ring`), 'it rings them');
+	await until(() => /mic on  Sam  0:0/.test(screen()), 'in the call');
+	assert.equal(voice.seen.find((x) => x.op === 0).d.server_id, DM);
+	click(3, 28);
+	await sees('mic off  Sam');
+	await until(() => asked().at(-1).self_mute && sound.mute, 'muted');
+	press('/deafen\r');
+	await sees('sound off  Sam');
+	await until(() => asked().at(-1).self_deaf && sound.deaf, 'deafened');
+	press('/mute\r');
+	await sees('mic on  Sam');
+	chat.call.light('2');
+	emit('VOICE_STATE_UPDATE', { user_id: '2', channel_id: DM });
+	press('\x1b[20~');
+	await sees('Leave the call');
+	press('\x1b');
+	await until(() => !chat.overlay, 'menu closed');
+	click(12, 28);
+	await until(() => !chat.call && sound.stopped, 'hung up');
+	await until(() => asked().at(-1).channel_id === null, 'told Discord');
+	await sees('You left the call.');
+	voice.stop();
 	for (const [columns, rows] of [[140, 30], [70, 20], [50, 12], [30, 8]]) {
 		Object.assign(output, { columns, rows });
 		if (columns === 140) ring(), await until(() => chat.ring, 'ring');
