@@ -6,6 +6,7 @@ import { UserError } from './api.js';
 import { dir as home } from './store.js';
 
 let loaded;
+export const used = () => !!loaded;
 
 function unpack() {
 	const { id, files, audify, davey } = JSON.parse(getAsset('native.json', 'utf8'));
